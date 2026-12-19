@@ -64,7 +64,28 @@ def main() -> None:
     tex = texture_score(cleaned, noisy)
     assert tex > 0.9, f"Expected near-1 texture score on flat patch, got {tex}"
 
-    print(f"all NPU tool tests passed (GAT round-trip max fp32={max_fp32:.2e}, fp16={max_fp16:.4f})")
+    # 4. Unbiased Mäkitalo & Foi inverse: mean preservation on a flat dark patch
+    #    after ideal denoising (E[gat_forward(noisy)] -> gat_inverse).
+    #    Compare against the naive algebraic inverse (which loses ~3.5 DN at ISO 7515).
+    #    At ISO 30 (16 DN) and ISO 7515 (64 DN, SNR > 2 sigma), bias is well below 0.25 DN;
+    #    at ISO 30 (16 DN) it is < 0.1 DN.
+    max_bias_dn = 0.0
+    for iso, dn_level, limit_dn in ((30.0, 16.0, 0.1), (7515.0, 64.0, 0.25)):
+        s_i, o_i = noise_params_at_iso(profile, iso)
+        a_i, b_i = effective_ab(s_i, o_i, wb_gains=(1.0, 1.0, 1.0), shading_gain=1.0)
+        dark_val = dn_level / 959.0
+        var = np.maximum(a_i * dark_val + b_i, 1e-12)
+        noisy_dark = dark_val + rng.standard_normal(size=(256, 256, 3)).astype(np.float32) * np.sqrt(var)
+        z_denoised = np.full_like(noisy_dark, np.mean(gat_forward(noisy_dark, a_i, b_i), axis=(0, 1), keepdims=True))
+        rec_dark = gat_inverse(z_denoised, a_i, b_i)
+        bias_dn = float(np.max(np.abs(np.mean(rec_dark, axis=(0, 1)) - dark_val))) * 959.0
+        max_bias_dn = max(max_bias_dn, bias_dn)
+        assert bias_dn < limit_dn, f"Unbiased GAT inverse bias too high at ISO {iso} ({dn_level} DN): {bias_dn:.4f} DN"
+
+    print(
+        f"all NPU tool tests passed (GAT round-trip max fp32={max_fp32:.2e}, "
+        f"fp16={max_fp16:.4f}, dark bias max={max_bias_dn:.4f} DN)"
+    )
 
 
 if __name__ == "__main__":

@@ -51,12 +51,19 @@ struct NpuBufferView {
     size_t bytes = 0;
 };
 
+struct NpuResult {
+    uint64_t frameId = 0;
+    int inIdx = -1;
+    int outIdx = -1;
+    double latencyMs = 0.0;
+};
+
 // Dedicated worker thread for NPU / LiteRT inference.
 // Threading contract:
-//   - submit() is non-blocking and never stalls the camera or submit thread.
-//   - If the worker is still busy with a previous frame, the old pending job is
-//     replaced so extra latency stays bounded to at most 1 frame.
-//   - pollResult() is non-blocking and returns the most recently completed frame.
+//   - submit() is non-blocking and only called AFTER the GPU pack fence has signalled.
+//   - Each submitted job carries explicit input/output buffer indices and frameId.
+//   - pollResult() is non-blocking and returns completed jobs with their exact frameId
+//     and buffer indices so the caller can return ownership safely.
 //   - When compiled without -DVESPER_HAS_LITERT, uses an identity copy stand-in
 //     so the full async GPU<->NPU data path can be verified without Tensor SDK.
 class NpuRunner {
@@ -75,6 +82,11 @@ public:
     void setChipName(const std::string& chip);
     std::string chipName() const;
 
+    // Test hook: artificially hold completed results for N subsequent submits
+    // to verify strict frameId matching and zero-ghosting fallback.
+    void setArtificialDelayFrames(int frames) { delayFrames_ = frames > 0 ? frames : 0; }
+    int artificialDelayFrames() const { return delayFrames_.load(); }
+
     // Whether LiteRT headers & runtime were compiled into this binary.
     static constexpr bool litertCompiled() {
 #ifdef VESPER_HAS_LITERT
@@ -90,9 +102,11 @@ public:
     bool usingStandIn() const { return usingStandIn_.load(); }
     std::string accelerator() const;
 
-    // Non-blocking frame submission. Returns false if the worker wasn't ready
-    // (the caller falls back to the normal GPU clean path for this frame).
+    // Non-blocking frame submission. Must only be called after the GPU fence for
+    // input buffer `inIdx` has signalled.
     bool submit(uint64_t frameId,
+                int inIdx,
+                int outIdx,
                 const NpuBufferView& input,
                 const NpuBufferView& output,
                 int width,
@@ -100,8 +114,8 @@ public:
                 int channels);
 
     // Non-blocking poll for a completed inference result.
-    // Returns true if a new completed result was written to the out params.
-    bool pollResult(uint64_t* frameId, double* latencyMs);
+    // Returns true if a completed result was popped into `out`.
+    bool pollResult(NpuResult* out);
 
     // Asynchronous probe (runs on a separate thread; never blocks UI or camera).
     void startProbe(const std::string& modelPath,
@@ -129,6 +143,8 @@ public:
 private:
     struct Job {
         uint64_t frameId = 0;
+        int inIdx = -1;
+        int outIdx = -1;
         NpuBufferView input;
         NpuBufferView output;
         int width = 0;
@@ -156,23 +172,20 @@ private:
     std::atomic<double> lastLatencyMs_{0.0};
     std::atomic<uint64_t> completedFrames_{0};
     std::atomic<uint64_t> lateFrames_{0};
+    std::atomic<int> delayFrames_{0};
 
     std::thread worker_;
     std::mutex mutex_;
     std::condition_variable cv_;
     bool stop_ = false;
-    bool hasPending_ = false;
-    Job pending_{};
-    bool hasResult_ = false;
-    uint64_t resultFrameId_ = 0;
-    double resultLatencyMs_ = 0.0;
+    std::deque<Job> pendingQueue_;
+    std::deque<NpuResult> delayedQueue_;
+    std::deque<NpuResult> readyQueue_;
 
     std::atomic<bool> probeRunning_{false};
     std::thread probeThread_;
 
 #ifdef VESPER_HAS_LITERT
-    // Opaque LiteRT CompiledModel handles when compiled with the Tensor SDK.
-    // CompiledModel is created with Options(Accelerator.NPU, Accelerator.GPU).
     void* litertEnv_ = nullptr;
     void* litertModel_ = nullptr;
     void* litertCompiled_ = nullptr;

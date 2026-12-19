@@ -11,14 +11,9 @@
 #include "shaders/green_fp16_probe1_spv.h"
 #include "shaders/green_fp16_probe2_spv.h"
 #include "shaders/green_fp16_exact_spv.h"
-#include <android/hardware_buffer.h>
-#if defined(__has_include)
-#if __has_include("shaders/npu_pack_spv.h") && __has_include("shaders/npu_unpack_spv.h")
-#define VESPER_HAVE_NPU_SPV 1
 #include "shaders/npu_pack_spv.h"
 #include "shaders/npu_unpack_spv.h"
-#endif
-#endif
+#include <android/hardware_buffer.h>
 
 #include <algorithm>
 #include <cmath>
@@ -281,29 +276,16 @@ bool VulkanEngine::createPipelines() {
     }
 
     VkDescriptorPoolSize sizes[] = {
-        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 10 * kRingSize + 4},
-        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 10 * kRingSize + 4},
-        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 26 * kRingSize + 8},
+        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 16 * kRingSize},
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 14 * kRingSize},
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 36 * kRingSize},
         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 10 * kRingSize},
     };
     VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    dpi.maxSets = 8 * kRingSize + 4; // unpack + green, render/clean/align per parity, plus NPU sets
+    dpi.maxSets = 14 * kRingSize; // unpack + green, render/clean/align/npuClean per parity, npuPack/npuUnpack per buffer
     dpi.poolSizeCount = 4;
     dpi.pPoolSizes = sizes;
     if (vkCreateDescriptorPool(device_, &dpi, nullptr, &descPool_) != VK_SUCCESS) return false;
-    {
-        VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-        ai.descriptorPool = descPool_;
-        ai.descriptorSetCount = 1;
-        ai.pSetLayouts = &npuPackLayout_;
-        if (vkAllocateDescriptorSets(device_, &ai, &npuPackSet_) != VK_SUCCESS) return false;
-        ai.pSetLayouts = &npuUnpackLayout_;
-        if (vkAllocateDescriptorSets(device_, &ai, &npuUnpackSet_) != VK_SUCCESS) return false;
-        for (int par = 0; par < 2; ++par) {
-            ai.pSetLayouts = &cleanLayout_;
-            if (vkAllocateDescriptorSets(device_, &ai, &npuCleanSets_[par]) != VK_SUCCESS) return false;
-        }
-    }
     for (auto& s : slots_) {
         VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
         ai.descriptorPool = descPool_;
@@ -315,12 +297,18 @@ bool VulkanEngine::createPipelines() {
             if (vkAllocateDescriptorSets(device_, &ai, &s.renderSets[par]) != VK_SUCCESS) return false;
             ai.pSetLayouts = &cleanLayout_;
             if (vkAllocateDescriptorSets(device_, &ai, &s.cleanSets[par]) != VK_SUCCESS) return false;
+            if (vkAllocateDescriptorSets(device_, &ai, &s.npuCleanSets[par]) != VK_SUCCESS) return false;
             ai.pSetLayouts = &alignLayout_;
             if (vkAllocateDescriptorSets(device_, &ai, &s.alignSets[par]) != VK_SUCCESS) return false;
         }
+        for (int b = 0; b < kNpuBufCount; ++b) {
+            ai.pSetLayouts = &npuPackLayout_;
+            if (vkAllocateDescriptorSets(device_, &ai, &s.npuPackSets[b]) != VK_SUCCESS) return false;
+            ai.pSetLayouts = &npuUnpackLayout_;
+            if (vkAllocateDescriptorSets(device_, &ai, &s.npuUnpackSets[b]) != VK_SUCCESS) return false;
+        }
         ai.pSetLayouts = &greenLayout_;
         if (vkAllocateDescriptorSets(device_, &ai, &s.greenSet) != VK_SUCCESS) return false;
-
     }
 
     VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
@@ -368,12 +356,9 @@ bool VulkanEngine::createPipelines() {
            (!fp16_ || hqFormat_ != VK_FORMAT_R16_SFLOAT ||
             (makePipe(kGreenFp16ExactSpv, sizeof(kGreenFp16ExactSpv), greenLayout_, greenPipeLayout_, greenExactPipe_) &&
              makePipe(kGreenFp16Probe1Spv, sizeof(kGreenFp16Probe1Spv), greenLayout_, greenPipeLayout_, greenProbe1Pipe_) &&
-             makePipe(kGreenFp16Probe2Spv, sizeof(kGreenFp16Probe2Spv), greenLayout_, greenPipeLayout_, greenProbe2Pipe_)))
-#ifdef VESPER_HAVE_NPU_SPV
-           && makePipe(kNpu_packSpv, sizeof(kNpu_packSpv), npuPackLayout_, npuPackPipeLayout_, npuPackPipe_, sizeof(int32_t))
-           && makePipe(kNpu_unpackSpv, sizeof(kNpu_unpackSpv), npuUnpackLayout_, npuUnpackPipeLayout_, npuUnpackPipe_, sizeof(int32_t))
-#endif
-           ;
+             makePipe(kGreenFp16Probe2Spv, sizeof(kGreenFp16Probe2Spv), greenLayout_, greenPipeLayout_, greenProbe2Pipe_))) &&
+           makePipe(kNpu_packSpv, sizeof(kNpu_packSpv), npuPackLayout_, npuPackPipeLayout_, npuPackPipe_, sizeof(int32_t)) &&
+           makePipe(kNpu_unpackSpv, sizeof(kNpu_unpackSpv), npuUnpackLayout_, npuUnpackPipeLayout_, npuUnpackPipe_, sizeof(int32_t));
 }
 
 void VulkanEngine::release() {
@@ -384,6 +369,7 @@ void VulkanEngine::release() {
     }
     drainAll();
     stopSubmitThread();
+    if (npuAllocThread_.joinable()) npuAllocThread_.join();
     destroySwapchain();
     {
         std::lock_guard<std::mutex> wl(windowMutex_);
@@ -607,11 +593,65 @@ void VulkanEngine::submitLoop() {
             }
         }
         if (ok && job.present) presentViewfinder(slots_[job.slot]);
+        // Non-blocking reap of any GPU slot whose fence has signalled: hands
+        // completed npu_pack buffers to the NPU worker and frees unpacked outputs.
+        reapCompletedNpuSlots();
         {
             std::lock_guard<std::mutex> lk(submitMutex_);
             submitBusy_ = false;
         }
         submitCv_.notify_all();
+    }
+}
+
+void VulkanEngine::reapCompletedNpuSlots() {
+    for (int i = 0; i < kRingSize; ++i) {
+        Slot& s = slots_[i];
+        if (!s.npuPendingFence) continue;
+        if (vkGetFenceStatus(device_, s.fence) != VK_SUCCESS) continue;
+        s.npuPendingFence = false;
+
+        int unpackOut = s.npuUnpackOutIdx;
+        s.npuUnpackOutIdx = -1;
+        int packIn = s.npuPackInIdx;
+        int packOut = s.npuPackOutIdx;
+        uint64_t packFrameId = s.npuPackFrameId;
+        int pw = s.npuPackW, ph = s.npuPackH, pch = s.npuPackCh;
+        s.npuPackInIdx = -1;
+        s.npuPackOutIdx = -1;
+
+        NpuBufferView inV{}, outV{};
+        bool doSubmit = false;
+        {
+            std::lock_guard<std::mutex> lk(npuMutex_);
+            if (unpackOut >= 0 && unpackOut < kNpuBufCount &&
+                npuOutBufs_[unpackOut].state == NpuOutState::GpuUnpacking) {
+                npuOutBufs_[unpackOut].state = NpuOutState::Free;
+                npuOutBufs_[unpackOut].frameId = 0;
+            }
+            if (packIn >= 0 && packIn < kNpuBufCount && packOut >= 0 && packOut < kNpuBufCount &&
+                npuInBufs_[packIn].state == NpuInState::GpuPacking &&
+                npuOutBufs_[packOut].state == NpuOutState::Free) {
+                npuInBufs_[packIn].state = NpuInState::NpuOwned;
+                npuOutBufs_[packOut].state = NpuOutState::NpuOwned;
+                npuOutBufs_[packOut].frameId = packFrameId;
+                inV = {npuInBufs_[packIn].ahb, npuInBufs_[packIn].vk.mapped, static_cast<size_t>(npuInBufs_[packIn].vk.size)};
+                outV = {npuOutBufs_[packOut].ahb, npuOutBufs_[packOut].vk.mapped, static_cast<size_t>(npuOutBufs_[packOut].vk.size)};
+                doSubmit = true;
+            } else if (packIn >= 0 && packIn < kNpuBufCount &&
+                       npuInBufs_[packIn].state == NpuInState::GpuPacking) {
+                // No free output buffer: return input buffer cleanly without stalling.
+                npuInBufs_[packIn].state = NpuInState::Free;
+                npuInBufs_[packIn].frameId = 0;
+            }
+        }
+        if (doSubmit) {
+            if (!npuRunner_.submit(packFrameId, packIn, packOut, inV, outV, pw, ph, pch)) {
+                std::lock_guard<std::mutex> lk(npuMutex_);
+                npuInBufs_[packIn].state = NpuInState::Free;
+                npuOutBufs_[packOut].state = NpuOutState::Free;
+            }
+        }
     }
 }
 
@@ -789,65 +829,98 @@ void VulkanEngine::destroyNpuSharedBuffer(NpuSharedBuffer& b) {
     b = NpuSharedBuffer{};
 }
 
-bool VulkanEngine::ensureNpuBuffers(uint32_t quadW, uint32_t quadH, int channels) {
-    const size_t pixels = static_cast<size_t>(quadW) * quadH;
-    // Align up to even pixel pairs for 5-channel uint packing.
-    const VkDeviceSize needBytes = ((pixels + 1) / 2) * 2 * static_cast<size_t>(channels) * sizeof(uint16_t);
-    if (npuCleanImage_.image && npuInBuf_.vk.buffer && npuInBuf_.vk.size >= needBytes) return true;
-    drainAll();
-    destroyNpuBuffers();
-    if (!createNpuSharedBuffer(needBytes, npuInBuf_) ||
-        !createNpuSharedBuffer(needBytes, npuOutBuf_) ||
-        !createImage(quadW, quadH, VK_FORMAT_R16G16B16A16_SFLOAT,
-                     VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, npuCleanImage_)) {
-        VK_LOGE("Failed to allocate NPU shared buffers / image");
-        destroyNpuBuffers();
-        return false;
-    }
-    npuZeroCopy_ = npuInBuf_.zeroCopy && npuOutBuf_.zeroCopy;
-    VK_LOGI("NPU shared buffers: %ux%ux%d (%zu bytes), path=%s",
-            quadW, quadH, channels, static_cast<size_t>(needBytes),
-            npuZeroCopy_.load() ? "zero-copy AHardwareBuffer" : "host-visible staging fallback");
-
-    // Transition npuCleanImage_ to GENERAL.
-    VkCommandBuffer cb = slots_[0].cmd;
-    vkResetCommandBuffer(cb, 0);
-    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vkBeginCommandBuffer(cb, &bi);
-    VkImageMemoryBarrier bar = imageBarrier(npuCleanImage_.image, 0, VK_ACCESS_SHADER_WRITE_BIT,
-                                            VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
-    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
-                         0, nullptr, 0, nullptr, 1, &bar);
-    vkEndCommandBuffer(cb);
-    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-    si.commandBufferCount = 1;
-    si.pCommandBuffers = &cb;
-    flushSubmits();
-    {
-        std::lock_guard<std::mutex> q(queueMutex_);
-        vkQueueSubmit(queue_, 1, &si, VK_NULL_HANDLE);
-        vkQueueWaitIdle(queue_);
-    }
-    return true;
+void VulkanEngine::requestNpuBuffersAsync(uint32_t quadW, uint32_t quadH, int channels) {
+    if (npuBuffersReady_.load() || npuAllocInProgress_.exchange(true)) return;
+    if (npuAllocThread_.joinable()) npuAllocThread_.join();
+    npuAllocThread_ = std::thread([this, quadW, quadH, channels] {
+        const auto t0 = Clock::now();
+        const size_t pixels = static_cast<size_t>(quadW) * quadH;
+        const VkDeviceSize needBytes = ((pixels + 1) / 2) * 2 * static_cast<size_t>(channels) * sizeof(uint16_t);
+        bool ok = true;
+        NpuInSlot newIn[kNpuBufCount];
+        NpuOutSlot newOut[kNpuBufCount];
+        Image newClean{};
+        for (int i = 0; i < kNpuBufCount && ok; ++i) {
+            ok = createNpuSharedBuffer(needBytes, newIn[i]) && createNpuSharedBuffer(needBytes, newOut[i]);
+        }
+        if (ok) {
+            ok = createImage(quadW, quadH, VK_FORMAT_R16G16B16A16_SFLOAT,
+                             VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, newClean);
+        }
+        if (!ok) {
+            VK_LOGE("Failed to allocate async NPU shared buffers / image");
+            for (int i = 0; i < kNpuBufCount; ++i) {
+                destroyNpuSharedBuffer(newIn[i]);
+                destroyNpuSharedBuffer(newOut[i]);
+            }
+            destroyImage(newClean);
+            npuAllocInProgress_ = false;
+            return;
+        }
+        bool zc = true;
+        {
+            std::lock_guard<std::mutex> lk(npuMutex_);
+            for (int i = 0; i < kNpuBufCount; ++i) {
+                npuInBufs_[i] = newIn[i];
+                npuInBufs_[i].state = NpuInState::Free;
+                npuOutBufs_[i] = newOut[i];
+                npuOutBufs_[i].state = NpuOutState::Free;
+                zc = zc && npuInBufs_[i].zeroCopy && npuOutBufs_[i].zeroCopy;
+            }
+            npuCleanImage_ = newClean;
+            npuZeroCopy_ = zc;
+        }
+        // Write per-slot descriptor sets once (no slot is using them yet).
+        writeAllNpuDescriptors();
+        npuCleanNeedLayoutInit_ = true;
+        npuBuffersReady_ = true;
+        npuAllocInProgress_ = false;
+        VK_LOGI("NPU shared buffers ready (%dx in/out, %ux%ux%d, %zu bytes each) in %.2f ms (off camera thread), path=%s",
+                kNpuBufCount, quadW, quadH, channels, static_cast<size_t>(needBytes), msSince(t0),
+                zc ? "zero-copy AHardwareBuffer" : "host-visible staging fallback");
+    });
 }
 
 void VulkanEngine::destroyNpuBuffers() {
-    destroyNpuSharedBuffer(npuInBuf_);
-    destroyNpuSharedBuffer(npuOutBuf_);
-    destroyImage(npuCleanImage_);
+    if (npuAllocThread_.joinable()) npuAllocThread_.join();
+    npuBuffersReady_ = false;
+    npuCleanNeedLayoutInit_ = false;
     npuZeroCopy_ = false;
-    npuInFlight_ = false;
-    npuReady_ = false;
+    std::lock_guard<std::mutex> lk(npuMutex_);
+    for (int i = 0; i < kNpuBufCount; ++i) {
+        destroyNpuSharedBuffer(npuInBufs_[i]);
+        npuInBufs_[i].state = NpuInState::Free;
+        npuInBufs_[i].frameId = 0;
+        destroyNpuSharedBuffer(npuOutBufs_[i]);
+        npuOutBufs_[i].state = NpuOutState::Free;
+        npuOutBufs_[i].frameId = 0;
+    }
+    destroyImage(npuCleanImage_);
+    for (auto& s : slots_) {
+        s.npuPackInIdx = -1;
+        s.npuPackOutIdx = -1;
+        s.npuUnpackOutIdx = -1;
+        s.npuPendingFence = false;
+    }
 }
 
-void VulkanEngine::writeNpuDescriptors(Slot& s) {
-    VkDescriptorBufferInfo params{s.params.buffer, 0, VK_WHOLE_SIZE};
-    VkDescriptorBufferInfo npuIn{npuInBuf_.vk.buffer, 0, VK_WHOLE_SIZE};
-    VkDescriptorBufferInfo npuOut{npuOutBuf_.vk.buffer, 0, VK_WHOLE_SIZE};
-    VkDescriptorImageInfo quadStorage{VK_NULL_HANDLE, quadImage_.view, VK_IMAGE_LAYOUT_GENERAL};
-    VkDescriptorImageInfo npuCleanStorage{VK_NULL_HANDLE, npuCleanImage_.view, VK_IMAGE_LAYOUT_GENERAL};
-    VkDescriptorImageInfo motion{VK_NULL_HANDLE, motionImage_.view, VK_IMAGE_LAYOUT_GENERAL};
+void VulkanEngine::drainNpuResultsLocked() {
+    NpuResult r;
+    while (npuRunner_.pollResult(&r)) {
+        if (r.inIdx >= 0 && r.inIdx < kNpuBufCount &&
+            npuInBufs_[r.inIdx].state == NpuInState::NpuOwned) {
+            npuInBufs_[r.inIdx].state = NpuInState::Free;
+            npuInBufs_[r.inIdx].frameId = 0;
+        }
+        if (r.outIdx >= 0 && r.outIdx < kNpuBufCount &&
+            npuOutBufs_[r.outIdx].state == NpuOutState::NpuOwned) {
+            npuOutBufs_[r.outIdx].state = NpuOutState::Ready;
+            npuOutBufs_[r.outIdx].frameId = r.frameId;
+        }
+    }
+}
+
+void VulkanEngine::writeAllNpuDescriptors() {
     auto w = [](VkDescriptorSet set, uint32_t binding, VkDescriptorType type) {
         VkWriteDescriptorSet x{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
         x.dstSet = set;
@@ -856,42 +929,53 @@ void VulkanEngine::writeNpuDescriptors(Slot& s) {
         x.descriptorType = type;
         return x;
     };
-    VkWriteDescriptorSet packW[3] = {
-        w(npuPackSet_, 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER),
-        w(npuPackSet_, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
-        w(npuPackSet_, 2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
-    };
-    packW[0].pBufferInfo = &params;
-    packW[1].pImageInfo = &quadStorage;
-    packW[2].pBufferInfo = &npuIn;
-    VkWriteDescriptorSet unpackW[4] = {
-        w(npuUnpackSet_, 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER),
-        w(npuUnpackSet_, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
-        w(npuUnpackSet_, 2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
-        w(npuUnpackSet_, 3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
-    };
-    unpackW[0].pBufferInfo = &params;
-    unpackW[1].pImageInfo = &quadStorage;
-    unpackW[2].pBufferInfo = &npuOut;
-    unpackW[3].pImageInfo = &npuCleanStorage;
-    vkUpdateDescriptorSets(device_, 3, packW, 0, nullptr);
-    vkUpdateDescriptorSets(device_, 4, unpackW, 0, nullptr);
-    for (int par = 0; par < 2; ++par) {
-        VkDescriptorImageInfo target{VK_NULL_HANDLE, pingPong(par).view, VK_IMAGE_LAYOUT_GENERAL};
-        VkDescriptorImageInfo prev{VK_NULL_HANDLE, pingPong(par ^ 1).view, VK_IMAGE_LAYOUT_GENERAL};
-        VkWriteDescriptorSet cw[5] = {
-            w(npuCleanSets_[par], 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER),
-            w(npuCleanSets_[par], 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
-            w(npuCleanSets_[par], 2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
-            w(npuCleanSets_[par], 3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
-            w(npuCleanSets_[par], 4, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
-        };
-        cw[0].pBufferInfo = &params;
-        cw[1].pImageInfo = &npuCleanStorage;
-        cw[2].pImageInfo = &prev;
-        cw[3].pImageInfo = &target;
-        cw[4].pImageInfo = &motion;
-        vkUpdateDescriptorSets(device_, 5, cw, 0, nullptr);
+    VkDescriptorImageInfo quadStorage{VK_NULL_HANDLE, quadImage_.view, VK_IMAGE_LAYOUT_GENERAL};
+    VkDescriptorImageInfo npuCleanStorage{VK_NULL_HANDLE, npuCleanImage_.view, VK_IMAGE_LAYOUT_GENERAL};
+    VkDescriptorImageInfo motion{VK_NULL_HANDLE, motionImage_.view, VK_IMAGE_LAYOUT_GENERAL};
+    for (auto& s : slots_) {
+        VkDescriptorBufferInfo params{s.params.buffer, 0, VK_WHOLE_SIZE};
+        for (int b = 0; b < kNpuBufCount; ++b) {
+            VkDescriptorBufferInfo npuIn{npuInBufs_[b].vk.buffer, 0, VK_WHOLE_SIZE};
+            VkDescriptorBufferInfo npuOut{npuOutBufs_[b].vk.buffer, 0, VK_WHOLE_SIZE};
+            VkWriteDescriptorSet packW[3] = {
+                w(s.npuPackSets[b], 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER),
+                w(s.npuPackSets[b], 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+                w(s.npuPackSets[b], 2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
+            };
+            packW[0].pBufferInfo = &params;
+            packW[1].pImageInfo = &quadStorage;
+            packW[2].pBufferInfo = &npuIn;
+            vkUpdateDescriptorSets(device_, 3, packW, 0, nullptr);
+
+            VkWriteDescriptorSet unpackW[4] = {
+                w(s.npuUnpackSets[b], 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER),
+                w(s.npuUnpackSets[b], 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+                w(s.npuUnpackSets[b], 2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
+                w(s.npuUnpackSets[b], 3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+            };
+            unpackW[0].pBufferInfo = &params;
+            unpackW[1].pImageInfo = &quadStorage;
+            unpackW[2].pBufferInfo = &npuOut;
+            unpackW[3].pImageInfo = &npuCleanStorage;
+            vkUpdateDescriptorSets(device_, 4, unpackW, 0, nullptr);
+        }
+        for (int par = 0; par < 2; ++par) {
+            VkDescriptorImageInfo target{VK_NULL_HANDLE, pingPong(par).view, VK_IMAGE_LAYOUT_GENERAL};
+            VkDescriptorImageInfo prev{VK_NULL_HANDLE, pingPong(par ^ 1).view, VK_IMAGE_LAYOUT_GENERAL};
+            VkWriteDescriptorSet cw[5] = {
+                w(s.npuCleanSets[par], 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER),
+                w(s.npuCleanSets[par], 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+                w(s.npuCleanSets[par], 2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+                w(s.npuCleanSets[par], 3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+                w(s.npuCleanSets[par], 4, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+            };
+            cw[0].pBufferInfo = &params;
+            cw[1].pImageInfo = &npuCleanStorage;
+            cw[2].pImageInfo = &prev;
+            cw[3].pImageInfo = &target;
+            cw[4].pImageInfo = &motion;
+            vkUpdateDescriptorSets(device_, 5, cw, 0, nullptr);
+        }
     }
 }
 
@@ -1345,23 +1429,51 @@ bool VulkanEngine::processFrame(const FrameInput& in, int* encoderSlot) {
     const int repeat = repeatPass_, exps = experiments_;
     const int32_t npuCh = npuChannels_.load();
     const bool wantNpu = (exps & kExpNpuNr) != 0 && npuShadersAvailable();
-    bool useNpuUnpack = false;
-    bool runNpuPack = false;
+    int packInIdx = -1;
+    int packOutIdx = -1;
+    int unpackOutIdx = -1;
+    uint64_t curNpuFrameId = 0;
     if (wantNpu) {
         const uint32_t qw = static_cast<uint32_t>(g.rawW / 2), qh = static_cast<uint32_t>(g.rawH / 2);
-        if (ensureNpuBuffers(qw, qh, npuCh)) {
-            writeNpuDescriptors(s);
-            uint64_t doneId = 0;
-            double doneMs = 0.0;
-            if (npuRunner_.pollResult(&doneId, &doneMs)) {
-                npuInFlight_ = false;
-                npuReady_ = true;
-            } else if (npuInFlight_) {
+        if (!npuBuffersReady_.load()) {
+            // Allocate off the camera thread: never drainAll() / vkQueueWaitIdle() here.
+            requestNpuBuffersAsync(qw, qh, npuCh);
+        } else {
+            curNpuFrameId = ++npuFrameId_;
+            std::lock_guard<std::mutex> lk(npuMutex_);
+            drainNpuResultsLocked();
+            // Option (b): use an NPU output ONLY if its frameId matches this exact frame.
+            // Any stale result from an earlier frame is discarded and counted as late —
+            // never mix frame N's NPU output with frame M's quad/motion/history.
+            for (int i = 0; i < kNpuBufCount; ++i) {
+                if (npuOutBufs_[i].state != NpuOutState::Ready) continue;
+                if (npuOutBufs_[i].frameId == curNpuFrameId && unpackOutIdx < 0) {
+                    npuOutBufs_[i].state = NpuOutState::GpuUnpacking;
+                    unpackOutIdx = i;
+                } else {
+                    npuOutBufs_[i].state = NpuOutState::Free;
+                    npuOutBufs_[i].frameId = 0;
+                    npuRunner_.recordLateFrame();
+                }
+            }
+            if (unpackOutIdx < 0) {
                 npuRunner_.recordLateFrame();
             }
-            useNpuUnpack = npuReady_;
-            runNpuPack = true;
-            if (useNpuUnpack) {
+            // Pick a free input + free output buffer to pack into. If none is free, skip packing.
+            for (int i = 0; i < kNpuBufCount; ++i) {
+                if (npuInBufs_[i].state == NpuInState::Free) { packInIdx = i; break; }
+            }
+            for (int i = 0; i < kNpuBufCount; ++i) {
+                if (npuOutBufs_[i].state == NpuOutState::Free) { packOutIdx = i; break; }
+            }
+            if (packInIdx >= 0 && packOutIdx >= 0) {
+                npuInBufs_[packInIdx].state = NpuInState::GpuPacking;
+                npuInBufs_[packInIdx].frameId = curNpuFrameId;
+            } else {
+                packInIdx = -1;
+                packOutIdx = -1;
+            }
+            if (unpackOutIdx >= 0) {
                 // Spatial NR comes from the NPU path; keep TNR and hot-pixel repair
                 // in clean.comp, with GPU chroma NR turned off.
                 params.noise[1] = 0.0f;
@@ -1369,6 +1481,8 @@ bool VulkanEngine::processFrame(const FrameInput& in, int* encoderSlot) {
             }
         }
     }
+    const bool useNpuUnpack = unpackOutIdx >= 0;
+    const bool runNpuPack = packInIdx >= 0;
     // Experiments: pipeline variant.
     VkPipeline greenPipe = (exps & kExpHqExactShading) && greenExactPipe_ ? greenExactPipe_ : greenPipe_;
     constexpr uint32_t renderWgX = 16, renderWgY = 8; // render.comp workgroup
@@ -1476,14 +1590,22 @@ bool VulkanEngine::processFrame(const FrameInput& in, int* encoderSlot) {
 
     if (runNpuPack) {
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, npuPackPipe_);
-        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, npuPackPipeLayout_, 0, 1, &npuPackSet_, 0, nullptr);
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, npuPackPipeLayout_, 0, 1,
+                                &s.npuPackSets[packInIdx], 0, nullptr);
         vkCmdPushConstants(cb, npuPackPipeLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(npuCh), &npuCh);
         vkCmdDispatch(cb, (static_cast<uint32_t>(g.rawW / 2) + 15) / 16,
                       (static_cast<uint32_t>(g.rawH / 2) + 7) / 8, 1);
     }
     if (useNpuUnpack) {
+        if (npuCleanNeedLayoutInit_.exchange(false)) {
+            VkImageMemoryBarrier initBar = imageBarrier(npuCleanImage_.image, 0, VK_ACCESS_SHADER_WRITE_BIT,
+                                                        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+                                 0, nullptr, 0, nullptr, 1, &initBar);
+        }
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, npuUnpackPipe_);
-        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, npuUnpackPipeLayout_, 0, 1, &npuUnpackSet_, 0, nullptr);
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, npuUnpackPipeLayout_, 0, 1,
+                                &s.npuUnpackSets[unpackOutIdx], 0, nullptr);
         vkCmdPushConstants(cb, npuUnpackPipeLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(npuCh), &npuCh);
         vkCmdDispatch(cb, (static_cast<uint32_t>(g.rawW / 2) + 15) / 16,
                       (static_cast<uint32_t>(g.rawH / 2) + 7) / 8, 1);
@@ -1496,7 +1618,7 @@ bool VulkanEngine::processFrame(const FrameInput& in, int* encoderSlot) {
     if (queryPool_) vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, queryPool_, q0 + 2);
     runPass(3, [&] {
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, cleanPipe_);
-        VkDescriptorSet cset = useNpuUnpack ? npuCleanSets_[pingParity_] : s.cleanSets[pingParity_];
+        VkDescriptorSet cset = useNpuUnpack ? s.npuCleanSets[pingParity_] : s.cleanSets[pingParity_];
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, cleanPipeLayout_, 0, 1, &cset, 0, nullptr);
         vkCmdDispatch(cb, (static_cast<uint32_t>(g.rawW / 2) + cleanWgX - 1) / cleanWgX,
                       (static_cast<uint32_t>(g.rawH / 2) + cleanWgY - 1) / cleanWgY, 1);
@@ -1560,13 +1682,17 @@ bool VulkanEngine::processFrame(const FrameInput& in, int* encoderSlot) {
         s.encoderHold = true;
         *encoderSlot = idx;
     }
-    if (runNpuPack && !npuInFlight_ && npuInBuf_.vk.mapped && npuOutBuf_.vk.mapped) {
-        // Kick off async NPU inference on the worker thread (never blocks camera/submit).
-        NpuBufferView inV{npuInBuf_.ahb, npuInBuf_.vk.mapped, static_cast<size_t>(npuInBuf_.vk.size)};
-        NpuBufferView outV{npuOutBuf_.ahb, npuOutBuf_.vk.mapped, static_cast<size_t>(npuOutBuf_.vk.size)};
-        if (npuRunner_.submit(++npuFrameId_, inV, outV, g.rawW / 2, g.rawH / 2, npuCh)) {
-            npuInFlight_ = true;
-        }
+    if (runNpuPack || useNpuUnpack) {
+        // Record metadata on the slot; the submit thread submits to NpuRunner
+        // ONLY after this slot's GPU fence signals (never right after recording).
+        s.npuPackInIdx = packInIdx;
+        s.npuPackOutIdx = packOutIdx;
+        s.npuPackFrameId = curNpuFrameId;
+        s.npuPackW = g.rawW / 2;
+        s.npuPackH = g.rawH / 2;
+        s.npuPackCh = npuCh;
+        s.npuUnpackOutIdx = unpackOutIdx;
+        s.npuPendingFence = true;
     }
     nextSlot_ = (nextSlot_ + 1) % kRingSize;
     pingParity_ ^= 1; // this frame's clean output is the next frame's history
@@ -1603,6 +1729,7 @@ bool VulkanEngine::processFrame(const FrameInput& in, int* encoderSlot) {
 // Reads the slot's previous-frame timestamps (its fence has signalled) and
 // switches tile alignment off if the GPU can't keep up with the camera.
 void VulkanEngine::readTimestamps(int slot) {
+    reapCompletedNpuSlots();
     Slot& s = slots_[slot];
     if (!queryPool_ || !s.timed) return;
     s.timed = false;

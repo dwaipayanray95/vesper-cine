@@ -741,14 +741,57 @@ int main() {
             ok = runSeq(0, pass, other) && ok;
             repeatDiff = std::max(repeatDiff, maxDiff(cur, other));
         }
-        // Phase 1B: NPU NR experiment (identity stand-in: pack -> copy -> unpack).
-        ok = runSeq(VulkanEngine::kExpNpuNr, -1, other) && ok;
-        int npuDiff = maxDiff(cur, other);
-        std::printf("  NPU NR (kExpNpuNr, identity stand-in, shaders=%s): max diff vs normal = %d codes\n",
-                    gpu.npuShadersAvailable() ? "yes" : "pending-spv", npuDiff);
-        if (!gpu.npuShadersAvailable()) {
-            // Without compiled npu_pack/unpack SPIR-V headers the experiment is a no-op.
-            check(npuDiff == 0, "NPU NR no-op without SPIR-V leaves output byte-identical", npuDiff, 0);
+        // Phase 1B: NPU NR experiment (double-buffered, fence-gated, strict frameId matching).
+        // Measure camera-thread call time on the frame that enables kExpNpuNr (no drainAll/waitIdle).
+        {
+            const uint64_t lateBefore = gpu.npuLateFrames();
+            gpu.npuRunner().setArtificialDelayFrames(1);
+            gpu.setExperiments(VulkanEngine::kExpNpuNr);
+            const auto tToggle0 = std::chrono::steady_clock::now();
+            P010 npuFr{};
+            bool nok = runFrame(gpu, makeNoisyRaw10(TestScene(), 40), ap, nullptr, npuFr);
+            const double toggleMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tToggle0).count();
+            // Run a short moving pan sequence with artificial 1-frame NPU delay.
+            // Because option (b) only accepts results matching the current frameId,
+            // every delayed frame falls back to the normal GPU path with 0 ghosting.
+            struct NpuPan : Scene {
+                int shift;
+                explicit NpuPan(int s) : shift(s) {}
+                Vec3 at(int x, int y) const override {
+                    int sx = x - shift;
+                    float v = static_cast<float>(0.08 + 0.06 * std::sin(sx * 0.09) * std::cos(y * 0.07) +
+                                                 ((sx / 32 + y / 32) % 2 ? 0.03 : 0.0));
+                    return {v, v, v};
+                }
+            };
+            std::vector<uint16_t> panNormal, panDelayed;
+            FrameParams panP = baseParams(0);
+            panP.cleanFlags[1] = 1;
+            panP.cleanFlags[3] = 1;
+            panP.noise[0] = 0.7f;
+            panP.noise[1] = 0.5f;
+            gpu.setExperiments(0);
+            runFrame(gpu, raw, baseParams(0), nullptr, npuFr);
+            for (int f = 0; f < 5; ++f) {
+                ok = runFrame(gpu, makeNoisyRaw10(NpuPan(f * 12), 100 + f), panP, nullptr, npuFr) && ok;
+            }
+            panNormal.assign(npuFr.y, npuFr.y + OUT_W * OUT_H * 3 / 2);
+
+            gpu.setExperiments(VulkanEngine::kExpNpuNr);
+            gpu.npuRunner().setArtificialDelayFrames(1);
+            runFrame(gpu, raw, baseParams(0), nullptr, npuFr);
+            for (int f = 0; f < 5; ++f) {
+                ok = runFrame(gpu, makeNoisyRaw10(NpuPan(f * 12), 100 + f), panP, nullptr, npuFr) && ok;
+            }
+            panDelayed.assign(npuFr.y, npuFr.y + OUT_W * OUT_H * 3 / 2);
+            const int panDiff = maxDiff(panNormal, panDelayed);
+            const uint64_t lateDelta = gpu.npuLateFrames() - lateBefore;
+            gpu.npuRunner().setArtificialDelayFrames(0);
+            std::printf("  NPU NR (kExpNpuNr, shaders=%s): toggle frame %.2f ms, delayed pan max diff = %d codes, late frames = %llu\n",
+                        gpu.npuShadersAvailable() ? "yes" : "no", toggleMs, panDiff,
+                        static_cast<unsigned long long>(lateDelta));
+            check(nok && gpu.npuShadersAvailable(), "NPU NR shaders compiled and experiment frame runs", gpu.npuShadersAvailable(), 1);
+            check(panDiff == 0, "NPU NR moving pan with 1-frame delay falls back cleanly (0 codes, no ghosting)", panDiff, 0);
         }
         gpu.setExperiments(0);
         gpu.setRepeatPass(-1);

@@ -20,8 +20,23 @@ layout(push_constant) uniform NpuPush {
 
 float gatInverse(float z, float a, float b) {
     if (a > 1e-8) {
-        float halfAz = 0.5 * a * z;
-        return max((halfAz * halfAz - 0.375 * a * a - b) / a, 0.0);
+        // Mäkitalo & Foi (2013) closed-form approximation of the exact unbiased
+        // inverse of the Generalised Anscombe Transform (IEEE TIP 22(10)).
+        // With z = (2/a)*sqrt(a*x + 3/8*a^2 + b), D = z directly in Poisson units.
+        float sigma2 = b / (a * a);
+        float D = max(z, 0.0);
+        float dMin = 2.0 * sqrt(0.375 + sigma2);
+        if (D <= dMin) return 0.0;
+        float invD = 1.0 / D;
+        float invD2 = invD * invD;
+        const float kSqrt32 = 1.22474487139; // sqrt(3.0 / 2.0)
+        float yP = 0.25 * D * D
+                 + 0.25 * kSqrt32 * invD
+                 - 1.375 * invD2
+                 + 0.625 * kSqrt32 * invD2 * invD
+                 - 0.125
+                 - sigma2;
+        return max(a * yP, 0.0);
     }
     return max(z * sqrt(max(b, 1e-12)), 0.0);
 }

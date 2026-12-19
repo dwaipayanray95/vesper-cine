@@ -110,12 +110,19 @@ dependencies {
     // FileProvider (Send calibration, 0.29.0); Gradle picks the newest version already pulled in.
     implementation("androidx.core:core:1.12.0")
 
-    // TODO(npu-phase-1a): Enable once the owner has signed up for the Google Tensor SDK beta
-    // (https://developers.google.com/edge/litert/next/npu) and LiteRT >= 2.3.0 artifacts are
-    // available in Maven / configured repositories. Pass -PenableLiteRtNpu=true to Gradle.
+    // LiteRT CPU/GPU runtime (public Maven artifact) is separate from the Google Tensor
+    // NPU runtime (beta, opt-in via -PenableLiteRtNpu=true).
+    // Default ON for profile builds so the Developer NPU Probe can benchmark real
+    // .tflite models on CPU and GPU; opt out with -PenableLiteRt=false.
+    val isProfileBuild = gradle.startParameter.taskNames.any { it.contains("Profile", ignoreCase = true) }
+    val enableLiteRt = (project.findProperty("enableLiteRt") as? String)?.toBoolean() ?: isProfileBuild
     val enableLiteRtNpu = (project.findProperty("enableLiteRtNpu") as? String)?.toBoolean() == true
-    if (enableLiteRtNpu) {
+    if (enableLiteRt || enableLiteRtNpu) {
         implementation("com.google.ai.edge.litert:litert:2.3.0")
+    }
+    // TODO(npu-phase-1a): Enable once the owner has signed up for the Google Tensor SDK beta
+    // (https://developers.google.com/edge/litert/next/npu). Pass -PenableLiteRtNpu=true.
+    if (enableLiteRtNpu) {
         implementation("com.google.ai.edge.litert:litert-npu-runtime-google-tensor:2.3.0")
     }
 }

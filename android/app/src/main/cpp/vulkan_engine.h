@@ -130,11 +130,13 @@ public:
     static constexpr int kExpHqExactShading = 32;
     // Phase 1B: spatial NR on the NPU (Anscombe pack -> async NPU -> unpack -> TNR).
     static constexpr int kExpNpuNr = 64;
+    static constexpr int kNpuBufCount = 2;
     void setExperiments(int mask) { experiments_ = mask; }
     NpuRunner& npuRunner() { return npuRunner_; }
     bool npuZeroCopy() const { return npuZeroCopy_.load(); }
     uint64_t npuLateFrames() const { return npuRunner_.lateFrames(); }
     bool npuShadersAvailable() const;
+    bool npuBuffersReady() const { return npuBuffersReady_.load(); }
     void setNpuChannels(int channels) { npuChannels_ = (channels == 5) ? 5 : 4; }
     int npuChannels() const { return npuChannels_.load(); }
     // GPU benchmark: run the motion search every n-th frame (2 = normal,
@@ -178,6 +180,15 @@ private:
         VkDescriptorSet alignSets[2] = {};
         VkDescriptorSet renderSets[2] = {};
         VkDescriptorSet greenSet = VK_NULL_HANDLE;
+        VkDescriptorSet npuPackSets[kNpuBufCount] = {};
+        VkDescriptorSet npuUnpackSets[kNpuBufCount] = {};
+        VkDescriptorSet npuCleanSets[2] = {}; // cleanSets reading npuCleanImage_ instead of quadImage_
+        int npuPackInIdx = -1;
+        int npuPackOutIdx = -1;
+        uint64_t npuPackFrameId = 0;
+        int npuPackW = 0, npuPackH = 0, npuPackCh = 4;
+        int npuUnpackOutIdx = -1;
+        bool npuPendingFence = false;
         bool vfReadbackPending = false;
         bool encoderHold = false; // guarded by encoderMutex_
         bool timed = false;       // timestamp queries were written for this slot's last frame
@@ -244,27 +255,36 @@ private:
     VkDescriptorSetLayout npuPackLayout_ = VK_NULL_HANDLE, npuUnpackLayout_ = VK_NULL_HANDLE;
     VkPipelineLayout npuPackPipeLayout_ = VK_NULL_HANDLE, npuUnpackPipeLayout_ = VK_NULL_HANDLE;
     VkPipeline npuPackPipe_ = VK_NULL_HANDLE, npuUnpackPipe_ = VK_NULL_HANDLE;
-    VkDescriptorSet npuPackSet_ = VK_NULL_HANDLE, npuUnpackSet_ = VK_NULL_HANDLE;
-    VkDescriptorSet npuCleanSets_[2] = {}; // cleanSets reading npuCleanImage_ instead of quadImage_
     Image npuCleanImage_;
+    enum class NpuInState { Free, GpuPacking, NpuOwned };
+    enum class NpuOutState { Free, NpuOwned, Ready, GpuUnpacking };
     struct NpuSharedBuffer {
         Buffer vk;
         AHardwareBuffer* ahb = nullptr;
         bool zeroCopy = false;
+        uint64_t frameId = 0;
     };
-    NpuSharedBuffer npuInBuf_, npuOutBuf_;
+    struct NpuInSlot : NpuSharedBuffer { NpuInState state = NpuInState::Free; };
+    struct NpuOutSlot : NpuSharedBuffer { NpuOutState state = NpuOutState::Free; };
+    std::mutex npuMutex_;
+    NpuInSlot npuInBufs_[kNpuBufCount];
+    NpuOutSlot npuOutBufs_[kNpuBufCount];
     NpuRunner npuRunner_;
+    std::thread npuAllocThread_;
+    std::atomic<bool> npuAllocInProgress_{false};
+    std::atomic<bool> npuBuffersReady_{false};
+    std::atomic<bool> npuCleanNeedLayoutInit_{false};
     std::atomic<bool> npuZeroCopy_{false};
     std::atomic<int> npuChannels_{4};
-    bool npuInFlight_ = false;
-    bool npuReady_ = false;
     uint64_t npuFrameId_ = 0;
     bool haveAhbExt_ = false;
-    bool ensureNpuBuffers(uint32_t quadW, uint32_t quadH, int channels);
+    void requestNpuBuffersAsync(uint32_t quadW, uint32_t quadH, int channels);
     void destroyNpuBuffers();
     bool createNpuSharedBuffer(VkDeviceSize bytes, NpuSharedBuffer& out);
     void destroyNpuSharedBuffer(NpuSharedBuffer& b);
-    void writeNpuDescriptors(Slot& s);
+    void writeAllNpuDescriptors();
+    void drainNpuResultsLocked();
+    void reapCompletedNpuSlots();
     std::atomic<int> experiments_{0}, repeatPass_{-1}, alignInterval_{0};
     // Benchmark experiments / probes (VK_NULL_HANDLE where the variant doesn't apply: HQ ones need fp16 + R16F).
     VkPipeline greenProbe1Pipe_ = VK_NULL_HANDLE, greenProbe2Pipe_ = VK_NULL_HANDLE, greenExactPipe_ = VK_NULL_HANDLE;

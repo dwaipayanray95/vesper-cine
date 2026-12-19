@@ -6,8 +6,9 @@
 #include <cstring>
 
 #ifdef VESPER_HAS_LITERT
-// Only included when Gradle enables LiteRT (-DVESPER_HAS_LITERT=1) and the
-// LiteRT >= 2.3.0 C++ headers are on the include path.
+// Public LiteRT C++ API (com.google.ai.edge.litert:litert).
+// Only NPU execution requires the optional Google Tensor SDK runtime artifact
+// (com.google.ai.edge.litert:litert-npu-runtime-google-tensor).
 #include "litert/cc/litert_compiled_model.h"
 #include "litert/cc/litert_environment.h"
 #include "litert/cc/litert_model.h"
@@ -123,16 +124,55 @@ bool NpuRunner::loadModel(const std::string& path, int width, int height, int ch
     }
 
 #ifdef VESPER_HAS_LITERT
-    // TODO(phase-1a): Wire litert::Environment / Model / CompiledModel::Create
-    // with Options(Accelerator::kNpu, Accelerator::kGpu) (or Accelerator::kCpu
-    // when cpuOnly == true) once the Google Tensor SDK beta package is enabled
-    // in android/app/build.gradle.kts.
-    (void)cpuOnly;
-    NPU_LOGW("LiteRT header path enabled, model '%s' loading stub not yet linked to Tensor SDK", path.c_str());
+    // Create LiteRT Environment + Model + CompiledModel.
+    // On Tensor G5/G6 with the NPU runtime present, request NPU with GPU fallback;
+    // when cpuOnly == true, force CPU for the silent-fallback baseline comparison.
+    auto env = litert::Environment::Create({});
+    if (!env) {
+        NPU_LOGE("LiteRT Environment::Create failed");
+        return false;
+    }
+    auto model = litert::Model::CreateFromFile(path);
+    if (!model) {
+        NPU_LOGE("LiteRT Model::CreateFromFile failed for '%s'", path.c_str());
+        return false;
+    }
+    auto opts = litert::Options::Create();
+    if (!opts) {
+        NPU_LOGE("LiteRT Options::Create failed");
+        return false;
+    }
+    if (cpuOnly) {
+        opts->SetHardwareAccelerators(litert::HwAccelerators::kCpu);
+    } else {
+        opts->SetHardwareAccelerators(litert::HwAccelerators::kNpu | litert::HwAccelerators::kGpu);
+    }
+    auto compiled = litert::CompiledModel::Create(*env, *model, *opts);
+    if (!compiled) {
+        NPU_LOGW("LiteRT CompiledModel::Create (NPU|GPU) failed, retrying CPU for '%s'", path.c_str());
+        opts->SetHardwareAccelerators(litert::HwAccelerators::kCpu);
+        compiled = litert::CompiledModel::Create(*env, *model, *opts);
+        if (!compiled) {
+            NPU_LOGE("LiteRT CompiledModel::Create failed for '%s'", path.c_str());
+            return false;
+        }
+        std::lock_guard<std::mutex> lk(metaMutex_);
+        modelPath_ = path;
+        accelerator_ = "CPU (fallback)";
+        usingStandIn_ = false;
+        modelLoaded_ = true;
+    } else {
+        std::lock_guard<std::mutex> lk(metaMutex_);
+        modelPath_ = path;
+        accelerator_ = cpuOnly ? "CPU" : "NPU/GPU (requested)";
+        usingStandIn_ = false;
+        modelLoaded_ = true;
+    }
+    NPU_LOGI("Loaded LiteRT model '%s' in %.2f ms (accel=%s)", path.c_str(), msSince(t0), accelerator().c_str());
+    return true;
 #else
     (void)cpuOnly;
     NPU_LOGW("Built without LiteRT (VESPER_HAS_LITERT unset); falling back to identity stand-in for '%s'", path.c_str());
-#endif
     {
         std::lock_guard<std::mutex> lk(metaMutex_);
         modelPath_ = path;
@@ -141,9 +181,12 @@ bool NpuRunner::loadModel(const std::string& path, int width, int height, int ch
         modelLoaded_ = true;
     }
     return true;
+#endif
 }
 
 bool NpuRunner::submit(uint64_t frameId,
+                       int inIdx,
+                       int outIdx,
                        const NpuBufferView& input,
                        const NpuBufferView& output,
                        int width,
@@ -153,20 +196,17 @@ bool NpuRunner::submit(uint64_t frameId,
     {
         std::lock_guard<std::mutex> lk(mutex_);
         if (stop_) return false;
-        // Replace any stale pending job rather than queueing >1 frame of latency.
-        pending_ = Job{frameId, input, output, width, height, channels};
-        hasPending_ = true;
+        pendingQueue_.push_back(Job{frameId, inIdx, outIdx, input, output, width, height, channels});
     }
     cv_.notify_one();
     return true;
 }
 
-bool NpuRunner::pollResult(uint64_t* frameId, double* latencyMs) {
+bool NpuRunner::pollResult(NpuResult* out) {
     std::lock_guard<std::mutex> lk(mutex_);
-    if (!hasResult_) return false;
-    hasResult_ = false;
-    if (frameId) *frameId = resultFrameId_;
-    if (latencyMs) *latencyMs = resultLatencyMs_;
+    if (readyQueue_.empty()) return false;
+    if (out) *out = readyQueue_.front();
+    readyQueue_.pop_front();
     return true;
 }
 
@@ -198,10 +238,10 @@ void NpuRunner::workerLoop() {
         Job job;
         {
             std::unique_lock<std::mutex> lk(mutex_);
-            cv_.wait(lk, [this] { return stop_ || hasPending_; });
-            if (stop_ && !hasPending_) return;
-            job = pending_;
-            hasPending_ = false;
+            cv_.wait(lk, [this] { return stop_ || !pendingQueue_.empty(); });
+            if (stop_ && pendingQueue_.empty()) return;
+            job = pendingQueue_.front();
+            pendingQueue_.pop_front();
         }
         double elapsed = 0.0;
         const bool ok = runInference(job, elapsed);
@@ -209,9 +249,18 @@ void NpuRunner::workerLoop() {
             lastLatencyMs_ = elapsed;
             ++completedFrames_;
             std::lock_guard<std::mutex> lk(mutex_);
-            resultFrameId_ = job.frameId;
-            resultLatencyMs_ = elapsed;
-            hasResult_ = true;
+            NpuResult res{job.frameId, job.inIdx, job.outIdx, elapsed};
+            const int delay = delayFrames_.load();
+            if (delay <= 0) {
+                readyQueue_.push_back(res);
+            } else {
+                // Hold results back by `delay` completed frames to simulate a slow NPU.
+                delayedQueue_.push_back(res);
+                while (static_cast<int>(delayedQueue_.size()) > delay) {
+                    readyQueue_.push_back(delayedQueue_.front());
+                    delayedQueue_.pop_front();
+                }
+            }
         }
     }
 }
@@ -280,13 +329,13 @@ NpuProbeReport NpuRunner::executeProbe(const std::string& modelPath,
 
     // Warm-up run.
     double tmpMs = 0.0;
-    runInference(Job{0, inView, outView, width, height, channels}, tmpMs);
+    runInference(Job{0, -1, -1, inView, outView, width, height, channels}, tmpMs);
 
     std::vector<double> times;
     times.reserve(static_cast<size_t>(r.runs));
     for (int i = 0; i < r.runs; ++i) {
         double ms = 0.0;
-        runInference(Job{static_cast<uint64_t>(i + 1), inView, outView, width, height, channels}, ms);
+        runInference(Job{static_cast<uint64_t>(i + 1), -1, -1, inView, outView, width, height, channels}, ms);
         times.push_back(ms);
     }
     r.medianMs = percentile(times, 0.50);
@@ -302,8 +351,6 @@ NpuProbeReport NpuRunner::executeProbe(const std::string& modelPath,
         cpuTimes.push_back(msSince(ct0));
     }
     r.cpuMedianMs = percentile(cpuTimes, 0.50);
-    // Flag "probably CPU" whenever the model reports NPU or GPU but runs at
-    // ~CPU speed (or when running the CPU stand-in).
     if (r.usingStandIn) {
         r.probablyCpu = true;
     } else if (r.cpuMedianMs > 0.0 && r.medianMs >= r.cpuMedianMs * 0.8) {

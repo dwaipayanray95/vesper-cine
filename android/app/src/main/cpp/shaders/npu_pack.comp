@@ -22,11 +22,10 @@ layout(push_constant) uniform NpuPush {
 } pc;
 
 float gatForward(float x, float a, float b) {
-    float xc = max(x, 0.0);
     if (a > 1e-8) {
-        return (2.0 / a) * sqrt(max(a * xc + 0.375 * a * a + b, 0.0));
+        return (2.0 / a) * sqrt(max(a * x + 0.375 * a * a + b, 0.0));
     }
-    return xc / sqrt(max(b, 1e-12));
+    return x / sqrt(max(b, 1e-12));
 }
 
 void main() {

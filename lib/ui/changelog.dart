@@ -8,9 +8,9 @@ class ChangelogEntry {
 
 const changelog = <ChangelogEntry>[
   ChangelogEntry('0.31.0', [
-    'Behind the scenes: groundwork for NPU noise reduction on Pixel 10 (Tensor G5/G6). Adds the NPU runner scaffold, GPU<->NPU Anscombe pack/unpack shaders, async scheduling with safe fallback to GPU noise reduction, Developer › NPU Probe tool, Developer › NPU Noise Reduction experiment switch, and model training tools under tools/npu/',
+    'Developer builds: new NPU Probe tool (Settings › Developer) to measure model latency and check which chip actually runs it (currently uses a built-in test stand-in until a Tensor NPU model is added)',
     'Device check now shows an informational NPU line (available / not detected + chip name); never blocks any phone',
-    'Default video output is unchanged (NPU Noise Reduction is off by default)',
+    'Behind the scenes: groundwork for future NPU noise reduction (off by default; video output is unchanged)',
   ]),
   ChangelogEntry('0.30.0', [
     'New: audio level meters. Two bars (left / right) under the record button: green up to -12 dB, amber to -6 dB, red above, and CLIP when the sound was too loud. Choose OFF, WHILE REC or ALWAYS in Settings › Audio (ALWAYS lets you set levels before a take; Android then shows its microphone-in-use dot)',

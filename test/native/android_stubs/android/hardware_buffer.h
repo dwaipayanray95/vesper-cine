@@ -1,14 +1,9 @@
+// Minimal host stand-in for <android/hardware_buffer.h>, verified against
+// NDK 28.2.13676358 sysroot/usr/include/android/hardware_buffer.h.
+// ARect and forward-declared AHardwareBuffer come from native_window.h.
 #pragma once
+#include "native_window.h"
 #include <cstdint>
-
-struct ARect {
-    int32_t left;
-    int32_t top;
-    int32_t right;
-    int32_t bottom;
-};
-
-struct AHardwareBuffer;
 
 struct AHardwareBuffer_Desc {
     uint32_t width;
