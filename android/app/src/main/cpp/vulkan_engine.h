@@ -18,6 +18,12 @@
 #include <thread>
 #include <vector>
 
+// Phase 1B frame data path is kept on branch npu/phase-1b.
+// On npu/phase-1 (Phase 1A only), compile it out so P010 stays byte-identical to main.
+#ifndef VESPER_NPU_FRAME_PATH
+#define VESPER_NPU_FRAME_PATH 0
+#endif
+
 #define VK_TAG "Vesper_Vulkan"
 #define VK_LOGI(...) vesperLog(ANDROID_LOG_INFO, VK_TAG, __VA_ARGS__)
 #define VK_LOGW(...) vesperLog(ANDROID_LOG_WARN, VK_TAG, __VA_ARGS__)

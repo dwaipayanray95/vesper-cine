@@ -12,10 +12,18 @@ plugins {
 // mapping / native symbol files uploaded (the upload would fail otherwise).
 val firebaseIsReal = !file("google-services.json").readText().contains("vesper-placeholder")
 
+val isProfileBuild = gradle.startParameter.taskNames.any { it.contains("Profile", ignoreCase = true) }
+val enableLiteRt = (project.findProperty("enableLiteRt") as? String)?.toBoolean() ?: isProfileBuild
+val enableLiteRtNpu = (project.findProperty("enableLiteRtNpu") as? String)?.toBoolean() == true
+
 android {
     namespace = "com.theawesomeray.vespercine"
     compileSdk = flutter.compileSdkVersion
     ndkVersion = flutter.ndkVersion
+
+    sourceSets.getByName("main").kotlin.srcDir(
+        if (enableLiteRt || enableLiteRtNpu) "src/litert/kotlin" else "src/noLitert/kotlin"
+    )
 
     firebaseCrashlytics {
         mappingFileUploadEnabled = firebaseIsReal
@@ -112,11 +120,11 @@ dependencies {
 
     // LiteRT CPU/GPU runtime (public Maven artifact) is separate from the Google Tensor
     // NPU runtime (beta, opt-in via -PenableLiteRtNpu=true).
+    // Note: com.google.ai.edge.litert:litert:2.3.0 and litert-api:2.3.0 do NOT ship Prefab
+    // or C/C++ headers, only the Kotlin CompiledModel API (src/litert/kotlin/NpuProbe.kt)
+    // and libLiteRt.so / liblitert_jni.so.
     // Default ON for profile builds so the Developer NPU Probe can benchmark real
     // .tflite models on CPU and GPU; opt out with -PenableLiteRt=false.
-    val isProfileBuild = gradle.startParameter.taskNames.any { it.contains("Profile", ignoreCase = true) }
-    val enableLiteRt = (project.findProperty("enableLiteRt") as? String)?.toBoolean() ?: isProfileBuild
-    val enableLiteRtNpu = (project.findProperty("enableLiteRtNpu") as? String)?.toBoolean() == true
     if (enableLiteRt || enableLiteRtNpu) {
         implementation("com.google.ai.edge.litert:litert:2.3.0")
     }

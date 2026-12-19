@@ -741,6 +741,7 @@ int main() {
             ok = runSeq(0, pass, other) && ok;
             repeatDiff = std::max(repeatDiff, maxDiff(cur, other));
         }
+#if VESPER_NPU_FRAME_PATH
         // Phase 1B: NPU NR experiment (double-buffered, fence-gated, strict frameId matching).
         // Measure camera-thread call time on the frame that enables kExpNpuNr (no drainAll/waitIdle).
         {
@@ -793,6 +794,9 @@ int main() {
             check(nok && gpu.npuShadersAvailable(), "NPU NR shaders compiled and experiment frame runs", gpu.npuShadersAvailable(), 1);
             check(panDiff == 0, "NPU NR moving pan with 1-frame delay falls back cleanly (0 codes, no ghosting)", panDiff, 0);
         }
+#else
+        std::printf("  NPU NR frame path compiled out (VESPER_NPU_FRAME_PATH=0, Phase 1A branch)\n");
+#endif
         gpu.setExperiments(0);
         gpu.setRepeatPass(-1);
         check(ok, "benchmark experiments and pass-cost probe frames run", ok, 1);

@@ -1428,7 +1428,12 @@ bool VulkanEngine::processFrame(const FrameInput& in, int* encoderSlot) {
 
     const int repeat = repeatPass_, exps = experiments_;
     const int32_t npuCh = npuChannels_.load();
+#if VESPER_NPU_FRAME_PATH
     const bool wantNpu = (exps & kExpNpuNr) != 0 && npuShadersAvailable();
+#else
+    (void)npuCh;
+    const bool wantNpu = false;
+#endif
     int packInIdx = -1;
     int packOutIdx = -1;
     int unpackOutIdx = -1;

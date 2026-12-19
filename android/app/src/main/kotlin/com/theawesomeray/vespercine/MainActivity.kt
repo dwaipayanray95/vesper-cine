@@ -241,6 +241,20 @@ class MainActivity : FlutterActivity() {
                 }
                 "audioInputs" -> result.success(audioInputs())
                 "routeAudioInput" -> result.success(routeAudioInput(call.argument<Int>("id") ?: 0))
+                "npuProbe" -> {
+                    val modelPath = call.argument<String>("modelPath") ?: ""
+                    val runs = call.argument<Int>("runs") ?: 100
+                    val cropMode = call.argument<Int>("cropMode") ?: 0
+                    val npuSdkEnabled = try {
+                        Class.forName("com.google.ai.edge.litert.BuiltinNpuAcceleratorProvider")
+                        false // Public litert-api ships the interface/stub; Tensor runtime is opt-in via enableLiteRtNpu.
+                    } catch (_: Throwable) {
+                        false
+                    }
+                    NpuProbe.runProbe(this, modelPath, runs, cropMode, npuSdkEnabled) { payload ->
+                        runOnUiThread { result.success(payload) }
+                    }
+                }
                 "encoderInfo" -> result.success(encoderInfo())
                 "encoderCheck" -> result.success(encoderCheck(call.argument<List<Int>>("fps") ?: listOf(24, 30, 48, 60)))
                 "deviceInfo" -> {

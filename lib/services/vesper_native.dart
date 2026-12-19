@@ -833,6 +833,21 @@ class VesperNative {
     }
   }
 
+  /// Runs the Kotlin LiteRT 2.3.0 CompiledModel probe (CPU + GPU) on a dedicated thread.
+  Future<Map<String, dynamic>?> npuProbeKotlin({String modelPath = '', int runs = 100, int cropMode = 0}) async {
+    try {
+      final raw = await _channel.invokeMapMethod<String, Object?>('npuProbe', {
+        'modelPath': modelPath,
+        'runs': runs,
+        'cropMode': cropMode,
+      });
+      if (raw == null) return null;
+      return Map<String, dynamic>.from(raw);
+    } catch (_) {
+      return null;
+    }
+  }
+
   /// GPU benchmark: motion search every n-th frame (0 = automatic, the guard decides).
   void setAlignInterval(int n) => _loaded ? _setAlignInterval(n) : null;
 

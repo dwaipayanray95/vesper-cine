@@ -844,24 +844,25 @@ class _SettingsScreenState extends State<SettingsScreen> {
       'Each speed-up experiment against the normal path, in alternating blocks so heat cancels out (~35 s, best at 60 fps)',
       _button('RUN', widget.onRunGpuAbTest, icon: Icons.compare_arrows),
     ),
-    _settingRow(
-      'NPU Noise Reduction',
-      npuNr
-          ? 'ON (experimental): Anscombe pack -> async NPU -> unpack -> TNR (falls back to GPU clean if late)'
-          : 'OFF (default): standard GPU noise reduction path',
-      Segmented(
-        options: const ['OFF', 'ON'],
-        selected: npuNr ? 1 : 0,
-        onSelected: (i) {
-          final on = i == 1;
-          setState(() => npuNr = on);
-          widget.onNpuNrChanged?.call(on);
-        },
+    if (widget.onNpuNrChanged != null)
+      _settingRow(
+        'NPU Noise Reduction',
+        npuNr
+            ? 'ON (experimental): Anscombe pack -> async NPU -> unpack -> TNR (falls back to GPU clean if late)'
+            : 'OFF (default): standard GPU noise reduction path',
+        Segmented(
+          options: const ['OFF', 'ON'],
+          selected: npuNr ? 1 : 0,
+          onSelected: (i) {
+            final on = i == 1;
+            setState(() => npuNr = on);
+            widget.onNpuNrChanged?.call(on);
+          },
+        ),
       ),
-    ),
     _settingRow(
       'NPU Probe',
-      'Runs the test model 100x at the current crop shape and reports latency, accelerator, CPU-fallback check and I/O types (log tag Vesper_NPU)',
+      'Runs the probe .tflite model on CPU and GPU (Kotlin LiteRT CompiledModel) at the current crop shape and reports init + median/p95 latency (log tag Vesper_NPU)',
       _button('RUN', widget.onRunNpuProbe, icon: Icons.memory),
     ),
     if (onCaptureCalibration != null)
