@@ -12,6 +12,7 @@ import '../services/device_check.dart';
 import '../services/gyroflow.dart';
 import '../services/pro_service.dart';
 import '../services/vesper_native.dart';
+import 'audio_meter_widget.dart';
 import 'cine_control_tile.dart';
 import 'pro_dialog.dart';
 import 'focus_panel.dart';
@@ -209,6 +210,13 @@ class _CameraScreenState extends State<CameraScreen> with SingleTickerProviderSt
   // Recording power saver (Settings › Recording): 0 off, 1 dim screen, 2 dim +
   // viewfinder off. Kicks in 10 s into a take (or after a wake-up tap).
   int _powerSaver = 0;
+  // Audio (0.30.0): microphone choice and level meters (0 off, 1 while recording, 2 always).
+  AudioInputChoice _audioInput = AudioInputChoice.automatic;
+  int _audioMeters = 2;
+  Timer? _levelTimer;
+  final ValueNotifier<AudioMeterReading?> _levels = ValueNotifier(null);
+  final AudioMeterSmoother _meterSmoother = AudioMeterSmoother();
+  int _lastLevelMs = 0;
   bool _saverActive = false;
   Timer? _saverTimer;
   static const _saverDelay = Duration(seconds: 10);
@@ -275,6 +283,8 @@ class _CameraScreenState extends State<CameraScreen> with SingleTickerProviderSt
     WidgetsBinding.instance.removeObserver(this);
     _poll?.cancel();
     _saverTimer?.cancel();
+    _levelTimer?.cancel();
+    _levels.dispose();
     _pulse.dispose();
     if (_recording) {
       _engine.stopRecording();
@@ -351,6 +361,7 @@ class _CameraScreenState extends State<CameraScreen> with SingleTickerProviderSt
     }
     if (!await _openAndStream(createTexture: true)) return;
     _poll = Timer.periodic(const Duration(milliseconds: 250), (_) => _onPoll());
+    _levelTimer = Timer.periodic(const Duration(milliseconds: 66), (_) => _onLevels());
     await _startupFlows();
   }
 
@@ -388,6 +399,8 @@ class _CameraScreenState extends State<CameraScreen> with SingleTickerProviderSt
     _engine.setScopes(_scopeMode != ScopeMode.off);
     _engine.setFrameRate(_fps);
     _applyShutter();
+    _engine.setAudioMonitor(_audioMeters == 2);
+    unawaited(_applyAudioInput());
 
     if (createTexture) {
       final (w, h) = _engine.outputSize();
@@ -400,6 +413,45 @@ class _CameraScreenState extends State<CameraScreen> with SingleTickerProviderSt
       _statusMessage = ok ? 'STREAMING' : 'FAILED TO START RAW STREAM';
     });
     return ok;
+  }
+
+  // --- Audio (0.30.0) ------------------------------------------------------
+  // ~15 Hz: the engine's peaks since the last call. The engine opens the level
+  // monitor only while streaming and not recording (the take's own stream
+  // feeds the meter while recording).
+  void _onLevels() {
+    if (_audioMeters == 0) {
+      if (_levels.value != null) _levels.value = null;
+      return;
+    }
+    final lv = _engine.audioLevels();
+    if (lv == null) return;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final dt = _lastLevelMs == 0 ? 0.066 : ((now - _lastLevelMs) / 1000.0).clamp(0.0, 1.0);
+    _lastLevelMs = now;
+    _levels.value = _meterSmoother.update(lv, dt, now);
+  }
+
+  /// Sends the chosen microphone to the engine (and routes Bluetooth). Returns a
+  /// message for the user when the choice could not be used.
+  Future<String?> _applyAudioInput() async {
+    final devices = await _engine.audioInputs();
+    final d = _audioInput.resolve(devices);
+    String? warning;
+    var id = d?.id ?? 0;
+    if (!await _engine.routeAudioInput(id)) {
+      id = 0;
+      await _engine.routeAudioInput(0);
+      warning = 'The Bluetooth microphone could not be connected: recording with the phone microphone';
+    } else if (!_audioInput.isAutomatic && d == null) {
+      warning = 'The chosen microphone is not connected: the phone picks one';
+    }
+    _engine.setAudioDevice(id);
+    _engine.log(
+        'Microphone: ${id != 0 ? d!.label : 'automatic'}${_audioInput.isAutomatic ? '' : ' (chosen: ${_audioInput.kind} ${_audioInput.name})'}, '
+        '${devices.length} input(s): ${devices.map((e) => '${e.id}=${e.label}').join(', ')}',
+        tag: 'Vesper_UI');
+    return warning;
   }
 
   @override
@@ -1348,6 +1400,8 @@ class _CameraScreenState extends State<CameraScreen> with SingleTickerProviderSt
     'gyroflow': _gyroflow,
     if (kDevTools) 'gyroOrientation': _gyroOrientation,
     'powerSaver': _powerSaver,
+    'audioInput': _audioInput.toJson(),
+    'audioMeters': _audioMeters,
     'tapLocks': _tapLocks,
     'tapSetsExposure': _tapSetsExposure,
     'useProfile': _useProfile,
@@ -1400,6 +1454,8 @@ class _CameraScreenState extends State<CameraScreen> with SingleTickerProviderSt
         _gyroOrientation = gyroOrientationOptions.contains(go) ? go : 'AUTO';
       }
       _powerSaver = get('powerSaver', _powerSaver).clamp(0, 2);
+      _audioInput = AudioInputChoice.fromJson(j['audioInput']);
+      _audioMeters = get('audioMeters', _audioMeters).clamp(0, 2);
       _tapLocks = get('tapLocks', _tapLocks);
       _tapSetsExposure = get('tapSetsExposure', _tapSetsExposure);
       _useProfile = get('useProfile', _useProfile);
@@ -1692,6 +1748,8 @@ class _CameraScreenState extends State<CameraScreen> with SingleTickerProviderSt
     RecordingFile? file;
     try {
       _engine.setRecordingQuality(1.0 + _recordQuality);
+      final micWarning = await _applyAudioInput(); // a mic may have been plugged in or out
+      if (micWarning != null) _toast(micWarning);
       final di = _deviceInfoMap;
       _engine.setGyroflowOrientation(kDevTools ? gyroOrientationForEngine(_gyroOrientation) : '');
       file = await _engine.startRecording(
@@ -1934,6 +1992,19 @@ class _CameraScreenState extends State<CameraScreen> with SingleTickerProviderSt
           onCropModeChanged: (m) async => await _toggleCrop(),
           isRecording: _recording,
           powerSaver: _powerSaver,
+          audioInput: _audioInput,
+          audioMeters: _audioMeters,
+          audioLevels: _levels,
+          loadAudioInputs: _engine.audioInputs,
+          onAudioInputChanged: (c) async {
+            setState(() => _audioInput = c);
+            final warning = await _applyAudioInput();
+            if (warning != null) _toast(warning);
+          },
+          onAudioMetersChanged: (m) {
+            setState(() => _audioMeters = m);
+            _engine.setAudioMonitor(m == 2);
+          },
           onPowerSaverChanged: (v) {
             setState(() => _powerSaver = v);
             if (_recording) {
@@ -2782,6 +2853,22 @@ class _CameraScreenState extends State<CameraScreen> with SingleTickerProviderSt
                 ),
               ),
             ),
+
+            // 5b. AUDIO LEVELS under the record button (never blocks taps)
+            if (_audioMeters == 2 || (_audioMeters == 1 && _recording))
+              Positioned(
+                right: 18,
+                top: 0,
+                bottom: 0,
+                child: Center(
+                  child: Transform.translate(
+                    offset: const Offset(0, 98),
+                    child: IgnorePointer(
+                      child: SizedBox(width: 66, height: 88, child: AudioMeterBars(levels: _levels)),
+                    ),
+                  ),
+                ),
+              ),
 
             // 6. BOTTOM BAR (subtle cinematic gradient so 16:9/open-gate frame remains visible, with safe area padding for curved corners)
             Positioned(

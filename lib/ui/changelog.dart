@@ -7,6 +7,11 @@ class ChangelogEntry {
 }
 
 const changelog = <ChangelogEntry>[
+  ChangelogEntry('0.30.0', [
+    'New: audio level meters. Two bars (left / right) under the record button: green up to -12 dB, amber to -6 dB, red above, and CLIP when the sound was too loud. Choose OFF, WHILE REC or ALWAYS in Settings › Audio (ALWAYS lets you set levels before a take; Android then shows its microphone-in-use dot)',
+    'New: choose the microphone (Settings › Audio): Automatic, the phone\'s own microphones, a wired or USB mic, or a Bluetooth headset (phone-call quality). Your choice is remembered and found again when you plug the mic back in; if it is not connected, the phone picks one and the app tells you',
+    'The app log now lists this phone\'s video encoders for 4K and the new APV pro codec (helps us decide what to add next)',
+  ]),
   ChangelogEntry('0.29.2', [
     'New: GYRO button in the left panel, under STAB (OIS). It switches Gyroflow motion data on and off for the next take, same as Settings › Recording › Gyroflow Data (Pro)',
     'Developer: the Gyroflow IMU orientation setting is now one button that opens a list, instead of a block of chips',

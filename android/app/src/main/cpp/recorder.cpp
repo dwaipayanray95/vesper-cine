@@ -1,4 +1,5 @@
 #include "recorder.h"
+#include "audio_meter.h"
 #include "app_log.h"
 #include "vulkan_engine.h"
 
@@ -172,6 +173,7 @@ bool Recorder::startAudio() {
     AAudioStreamBuilder_setFormat(b, AAUDIO_FORMAT_PCM_I16);
     AAudioStreamBuilder_setInputPreset(b, AAUDIO_INPUT_PRESET_CAMCORDER);
     AAudioStreamBuilder_setSharingMode(b, AAUDIO_SHARING_MODE_SHARED);
+    if (cfg_.audioDeviceId > 0) AAudioStreamBuilder_setDeviceId(b, cfg_.audioDeviceId);
     AAudioStreamBuilder_setDataCallback(b, &Recorder::audioCallback, this);
     aaudio_result_t r = AAudioStreamBuilder_openStream(b, &audioStream_);
     AAudioStreamBuilder_delete(b);
@@ -186,6 +188,7 @@ bool Recorder::startAudio() {
         audioStream_ = nullptr;
         return false;
     }
+    RLOGI("Microphone: requested device %d, opened device %d", cfg_.audioDeviceId, AAudioStream_getDeviceId(audioStream_));
 
     audioCodec_ = AMediaCodec_createEncoderByType("audio/mp4a-latm");
     if (!audioCodec_) return false;
@@ -220,6 +223,7 @@ aaudio_data_callback_result_t Recorder::audioCallback(AAudioStream*, void* user,
         self->ring_[at + 1] = src[i * kChannels + 1];
     }
     self->ringWrite_.store(w + frames, std::memory_order_release);
+    audioMeter().add(src, frames, kChannels);
     return AAUDIO_CALLBACK_RESULT_CONTINUE;
 }
 

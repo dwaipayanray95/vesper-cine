@@ -9,6 +9,8 @@ import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.hardware.display.DisplayManager
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
 import android.media.MediaCodecInfo.CodecProfileLevel
 import android.net.Uri
 import android.os.Build
@@ -237,6 +239,8 @@ class MainActivity : FlutterActivity() {
                         ActivityInfo.SCREEN_ORIENTATION_LOCKED else ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
                     result.success(true)
                 }
+                "audioInputs" -> result.success(audioInputs())
+                "routeAudioInput" -> result.success(routeAudioInput(call.argument<Int>("id") ?: 0))
                 "encoderInfo" -> result.success(encoderInfo())
                 "encoderCheck" -> result.success(encoderCheck(call.argument<List<Int>>("fps") ?: listOf(24, 30, 48, 60)))
                 "deviceInfo" -> {
@@ -453,7 +457,8 @@ class MainActivity : FlutterActivity() {
         for (info in list.codecInfos) {
             if (!info.isEncoder) continue
             for (type in info.supportedTypes) {
-                if (type != "video/hevc" && type != "video/av01") continue
+                // APV (Android 16 pro intra codec) is logged to see whether this phone has an encoder for it.
+                if (type != "video/hevc" && type != "video/av01" && type != "video/apv") continue
                 try {
                     val caps = info.getCapabilitiesForType(type)
                     val enc = caps.encoderCapabilities
@@ -467,9 +472,10 @@ class MainActivity : FlutterActivity() {
                     if (Build.VERSION.SDK_INT >= 33 && caps.isFeatureSupported("hdr-editing")) features.add("hdr-editing")
                     val profiles = caps.profileLevels.joinToString(",") { "${it.profile}:${it.level}" }
                     val fps1080 = try { video.getSupportedFrameRatesFor(1920, 1080).upper.toInt() } catch (e: Exception) { -1 }
+                    val fps2160 = try { video.getSupportedFrameRatesFor(3840, 2160).upper.toInt() } catch (e: Exception) { -1 }
                     out.add("${info.name} [$type, $hw] modes $modes, bitrate ${video.bitrateRange.lower / 1000}..${video.bitrateRange.upper / 1000000} Mb/s, " +
                         "quality ${enc.qualityRange.lower}..${enc.qualityRange.upper}, complexity ${enc.complexityRange.lower}..${enc.complexityRange.upper}, " +
-                        "1080p up to $fps1080 fps, features [${features.joinToString(",")}], profile:level $profiles")
+                        "1080p up to $fps1080 fps, 2160p up to $fps2160 fps, features [${features.joinToString(",")}], profile:level $profiles")
                 } catch (e: Exception) {
                     out.add("${info.name} [$type]: ${e.message}")
                 }
@@ -532,7 +538,55 @@ class MainActivity : FlutterActivity() {
         nativeSetViewfinderSurface(null)
     }
 
+    // --- Microphones (0.30.0) -------------------------------------------------
+    // The recorder (AAudio) opens the chosen device by its id. Bluetooth mics only
+    // deliver audio once they are the "communication device" (phone-call route,
+    // 16 kHz mono on most headsets), so that route is set while one is chosen.
+    private var btRouted = false
+
+    private fun audioKind(t: Int): String? = when (t) {
+        AudioDeviceInfo.TYPE_BUILTIN_MIC -> "builtin"
+        AudioDeviceInfo.TYPE_WIRED_HEADSET, AudioDeviceInfo.TYPE_LINE_ANALOG, AudioDeviceInfo.TYPE_LINE_DIGITAL -> "wired"
+        AudioDeviceInfo.TYPE_USB_DEVICE, AudioDeviceInfo.TYPE_USB_HEADSET, AudioDeviceInfo.TYPE_USB_ACCESSORY -> "usb"
+        AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> "bluetooth"
+        else -> if (Build.VERSION.SDK_INT >= 31 && t == AudioDeviceInfo.TYPE_BLE_HEADSET) "bluetooth" else null
+    }
+
+    private fun audioInputs(): List<Map<String, Any>> {
+        val am = getSystemService(AUDIO_SERVICE) as AudioManager
+        val out = mutableListOf<Map<String, Any>>()
+        for (d in am.getDevices(AudioManager.GET_DEVICES_INPUTS)) {
+            val kind = audioKind(d.type) ?: continue
+            if (kind == "bluetooth" && Build.VERSION.SDK_INT < 31) continue // no communication-device API
+            val channels = d.channelCounts.maxOrNull() ?: 0
+            out.add(mapOf("id" to d.id, "kind" to kind, "name" to (d.productName?.toString() ?: ""),
+                "address" to (d.address ?: ""), "channels" to channels))
+        }
+        return out
+    }
+
+    // Returns true when the device is ready to be recorded from.
+    private fun routeAudioInput(id: Int): Boolean {
+        if (Build.VERSION.SDK_INT < 31) return true
+        val am = getSystemService(AUDIO_SERVICE) as AudioManager
+        val dev = am.getDevices(AudioManager.GET_DEVICES_INPUTS).firstOrNull { it.id == id }
+        val bt = dev != null && audioKind(dev.type) == "bluetooth"
+        if (!bt) {
+            if (btRouted) { am.clearCommunicationDevice(); btRouted = false }
+            return true
+        }
+        // The communication device is an OUTPUT; find the headset's output side by address.
+        val target = am.availableCommunicationDevices.firstOrNull { it.address == dev!!.address }
+            ?: am.availableCommunicationDevices.firstOrNull { audioKind(it.type) == "bluetooth" }
+        btRouted = target != null && am.setCommunicationDevice(target)
+        return btRouted
+    }
+
     override fun onDestroy() {
+        if (btRouted && Build.VERSION.SDK_INT >= 31) {
+            (getSystemService(AUDIO_SERVICE) as AudioManager).clearCommunicationDevice()
+            btRouted = false
+        }
         releaseTexture()
         super.onDestroy()
     }

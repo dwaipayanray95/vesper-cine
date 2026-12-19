@@ -2,6 +2,7 @@
 // entry point MainActivity uses to hand over the viewfinder Surface.
 #include "camera_engine.h"
 #include "app_log.h"
+#include "audio_meter.h"
 #include "color_science.h"
 #include "dng_writer.h"
 #include "focus_controller.h"
@@ -64,6 +65,17 @@ struct Settings {
 std::unique_ptr<CameraEngine> gCamera;
 std::unique_ptr<VulkanEngine> gGpu;
 std::unique_ptr<Recorder> gRecorder;
+// Audio (0.30.0): chosen input device (AudioDeviceInfo id, 0 = system choice) and the
+// preview level monitor, which runs only while streaming and not recording (UI thread).
+std::atomic<int32_t> gAudioDevice{0};
+std::atomic<bool> gAudioMonitorWanted{false};
+std::mutex gAudioMonitorMutex;
+AudioMonitor gAudioMonitor;
+
+void stopAudioMonitor() {
+    std::lock_guard<std::mutex> lk(gAudioMonitorMutex);
+    gAudioMonitor.stop();
+}
 ImuLogger gImu; // Gyroflow motion log of the current take (own thread, see imu_logger.h)
 
 // Set by vesper_set_gyroflow_target() before a take, consumed by vesper_start_recording().
@@ -1733,6 +1745,7 @@ EXPORT int32_t vesper_start_stream() {
 }
 
 EXPORT int32_t vesper_stop_stream() {
+    stopAudioMonitor();
     if (gRecorder) gRecorder->stop("user");
     gImu.requestStop(); // only signals: the video path never waits for the motion file
     if (gCamera) gCamera->stopCapture();
@@ -1760,6 +1773,7 @@ void stopCalSweep() {
 }
 
 EXPORT void vesper_close_camera() {
+    stopAudioMonitor();
     stopIsoSweep();
     stopCalSweep();
     if (gRecorder) gRecorder->stop("user");
@@ -2368,6 +2382,8 @@ EXPORT int32_t vesper_start_recording(int32_t fd, int32_t codec, int32_t audio) 
     cfg.codec = codec == 1 ? VideoCodec::Av1 : VideoCodec::Hevc;
     cfg.quality = gRecordQuality.load();
     cfg.audio = audio != 0;
+    cfg.audioDeviceId = gAudioDevice.load();
+    stopAudioMonitor(); // never two input streams at once; the level poll restarts it after the take
     cfg.timestampRealtime = gCamera->sensorInfo().timestampRealtime;
     std::string error;
     GyroTarget gyro;
@@ -2422,6 +2438,51 @@ EXPORT void vesper_gyroflow_finish() {
 // Recording Quality: bitrate multiplier for the next take (1 standard, 2 high, 3 max).
 EXPORT void vesper_set_recording_quality(double scale) {
     gRecordQuality = std::clamp(scale, 1.0, 4.0);
+}
+
+// Microphone for the next take and the level monitor (AudioDeviceInfo id; 0 = the system's choice).
+EXPORT void vesper_set_audio_device(int32_t deviceId) {
+    gAudioDevice = std::max(0, deviceId);
+}
+
+// Levels before a take: the UI turns this on while the meters are shown.
+EXPORT void vesper_set_audio_monitor(int32_t enable) {
+    gAudioMonitorWanted = enable != 0;
+    if (!enable) stopAudioMonitor();
+}
+
+// Polled by the UI (~15 Hz). out[0], out[1] = peak dBFS left / right since the last call,
+// out[2] = 1 if a sample clipped, out[3] = source: 0 none, 1 level monitor, 2 recording.
+// Also starts / stops the preview monitor: on while streaming and not recording.
+EXPORT int32_t vesper_get_audio_levels(float* out) {
+    const bool recording = gRecorder && gRecorder->isRecording();
+    const bool streaming = gCamera && gCamera->isStreaming();
+    bool monitoring = false;
+    {
+        std::lock_guard<std::mutex> lk(gAudioMonitorMutex);
+        if (gAudioMonitorWanted && streaming && !recording) {
+            // A failed start is retried at most every 2 s (no log flood without permission).
+            static int64_t lastTryMs = -10000;
+            const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+            const bool deviceChanged = gAudioMonitor.running() && gAudioMonitor.deviceId() != gAudioDevice.load();
+            if ((!gAudioMonitor.running() || deviceChanged) && nowMs - lastTryMs >= 2000) {
+                lastTryMs = nowMs;
+                gAudioMonitor.start(gAudioDevice.load());
+            }
+        } else {
+            gAudioMonitor.stop();
+        }
+        monitoring = gAudioMonitor.running();
+    }
+    const AudioLevels l = audioMeter().read();
+    if (out) {
+        out[0] = l.peakDb[0];
+        out[1] = l.peakDb[1];
+        out[2] = l.clipped ? 1.0f : 0.0f;
+        out[3] = recording && (l.active || (gRecorder && gRecorder->status().audio)) ? 2.0f : (monitoring ? 1.0f : 0.0f);
+    }
+    return 0;
 }
 
 EXPORT void vesper_stop_recording() {
@@ -2542,6 +2603,7 @@ EXPORT int32_t vesper_get_status(char* out, int32_t maxLen) {
 }
 
 EXPORT void vesper_close() {
+    stopAudioMonitor();
     {
         std::lock_guard<std::mutex> lk(gFocusMutex);
         gFocusQuit = true;

@@ -6,6 +6,9 @@ import 'dart:io';
 import 'package:ffi/ffi.dart';
 import 'package:flutter/services.dart';
 
+import 'audio_input.dart';
+export 'audio_input.dart';
+
 class DetectedCamera {
   final String id;
   final int facing; // 0 front, 1 back, 2 external
@@ -333,6 +336,9 @@ class VesperNative {
   late final void Function(int, Pointer<Float>, Pointer<Float>, int, Pointer<Int32>) _setSensorProfile;
   late final void Function(int, Pointer<Float>, Pointer<Float>) _setShotNoiseProfile;
   late final void Function(double) _setRecordingQuality;
+  late final void Function(int) _setAudioDevice;
+  late final void Function(int) _setAudioMonitor;
+  late final int Function(Pointer<Float>) _getAudioLevels;
   late final void Function(int) _useColorProfile;
 
   VesperNative._() {
@@ -473,6 +479,10 @@ class VesperNative {
       _setRecordingQuality =
           _lib.lookupFunction<Void Function(Double), void Function(double)>('vesper_set_recording_quality');
       _useColorProfile = _lib.lookupFunction<Void Function(Int32), void Function(int)>('vesper_use_color_profile');
+      _setAudioDevice = _lib.lookupFunction<Void Function(Int32), void Function(int)>('vesper_set_audio_device');
+      _setAudioMonitor = _lib.lookupFunction<Void Function(Int32), void Function(int)>('vesper_set_audio_monitor');
+      _getAudioLevels =
+          _lib.lookupFunction<Int32 Function(Pointer<Float>), int Function(Pointer<Float>)>('vesper_get_audio_levels');
       _loaded = true;
     } catch (e) {
       _loaded = false;
@@ -978,6 +988,52 @@ class VesperNative {
   void setRecordingQuality(double scale) => _loaded ? _setRecordingQuality(scale) : null;
 
   void useColorProfile(bool on) => _loaded ? _useColorProfile(on ? 1 : 0) : null;
+
+  /// Microphone for the next take and the level monitor (AudioDeviceInfo id; 0 = the system's choice).
+  void setAudioDevice(int id) => _loaded ? _setAudioDevice(id) : null;
+
+  /// Levels before a take (the native side opens the mic only while streaming and not recording).
+  void setAudioMonitor(bool on) => _loaded ? _setAudioMonitor(on ? 1 : 0) : null;
+
+  final Pointer<Float> _levelsBuf = Platform.isAndroid ? calloc<Float>(4) : nullptr;
+
+  /// Peak levels since the previous call (poll ~15 times a second).
+  AudioLevels? audioLevels() {
+    if (!_loaded) return null;
+    _getAudioLevels(_levelsBuf);
+    final source = _levelsBuf[3].round();
+    return AudioLevels(_levelsBuf[0], _levelsBuf[1], _levelsBuf[2] > 0.5, AudioSource.values[source.clamp(0, 2)]);
+  }
+
+  /// Microphones Android offers (built-in, wired, USB, Bluetooth on Android 12+).
+  Future<List<AudioInput>> audioInputs() async {
+    if (!Platform.isAndroid) return const [];
+    try {
+      final raw = await _channel.invokeListMethod<Map<Object?, Object?>>('audioInputs') ?? const [];
+      return [
+        for (final m in raw)
+          AudioInput(
+            id: m['id'] as int,
+            kind: m['kind'] as String,
+            name: m['name'] as String? ?? '',
+            address: m['address'] as String? ?? '',
+            channels: m['channels'] as int? ?? 0,
+          ),
+      ];
+    } on PlatformException {
+      return const [];
+    }
+  }
+
+  /// Bluetooth mics need the phone-call route; others clear it. False if Bluetooth could not be routed.
+  Future<bool> routeAudioInput(int id) async {
+    if (!Platform.isAndroid) return true;
+    try {
+      return await _channel.invokeMethod<bool>('routeAudioInput', {'id': id}) ?? false;
+    } on PlatformException {
+      return false;
+    }
+  }
 
   /// One line per hardware HEVC / AV1 encoder: bitrate modes, ranges, profiles, features.
   Future<List<String>> encoderInfo() async {

@@ -15,6 +15,7 @@ add_library(vesper_engine SHARED
     dng_writer.cpp
     vulkan_engine.cpp
     recorder.cpp
+    audio_meter.cpp
     gyroflow.cpp
     imu_logger.cpp
 )

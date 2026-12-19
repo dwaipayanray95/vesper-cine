@@ -14,3 +14,4 @@ aaudio_result_t AAudioStreamBuilder_openStream(AAudioStreamBuilder*, AAudioStrea
 int32_t AAudioStream_getSampleRate(AAudioStream*); int32_t AAudioStream_getChannelCount(AAudioStream*);
 aaudio_result_t AAudioStream_requestStart(AAudioStream*); aaudio_result_t AAudioStream_requestStop(AAudioStream*); aaudio_result_t AAudioStream_close(AAudioStream*);
 aaudio_result_t AAudioStream_getTimestamp(AAudioStream*, clockid_t, int64_t*, int64_t*);
+void AAudioStreamBuilder_setDeviceId(AAudioStreamBuilder*, int32_t); int32_t AAudioStream_getDeviceId(AAudioStream*);

@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../build_flags.dart';
@@ -6,6 +7,7 @@ import '../services/gyroflow.dart';
 import '../services/pro_service.dart';
 import '../services/vesper_native.dart';
 import 'app_log_screen.dart';
+import 'audio_meter_widget.dart';
 import 'changelog.dart';
 import 'pro_dialog.dart';
 import 'value_picker.dart';
@@ -25,6 +27,12 @@ class SettingsScreen extends StatefulWidget {
   final bool isRecording;
   final int powerSaver; // while recording: 0 off, 1 dim screen, 2 dim + viewfinder off
   final ValueChanged<int> onPowerSaverChanged;
+  final AudioInputChoice audioInput;
+  final ValueChanged<AudioInputChoice>? onAudioInputChanged;
+  final int audioMeters; // 0 off, 1 while recording, 2 always
+  final ValueChanged<int>? onAudioMetersChanged;
+  final ValueListenable<AudioMeterReading?>? audioLevels;
+  final Future<List<AudioInput>> Function()? loadAudioInputs;
   final String gyroOrientation; // developer: AUTO or an IMU orientation string
   final ValueChanged<String>? onGyroOrientationChanged;
   final bool gyroflow; // write a Gyroflow motion file next to each clip (Pro)
@@ -84,6 +92,12 @@ class SettingsScreen extends StatefulWidget {
     required this.isRecording,
     this.powerSaver = 0,
     required this.onPowerSaverChanged,
+    this.audioInput = AudioInputChoice.automatic,
+    this.onAudioInputChanged,
+    this.audioMeters = 2,
+    this.onAudioMetersChanged,
+    this.audioLevels,
+    this.loadAudioInputs,
     this.gyroOrientation = 'AUTO',
     this.onGyroOrientationChanged,
     this.gyroflow = true,
@@ -152,6 +166,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
   late int cropMode = widget.cropMode;
   late int powerSaver = widget.powerSaver;
+  late AudioInputChoice audioInput = widget.audioInput;
+  late int audioMeters = widget.audioMeters;
+  List<AudioInput>? _mics; // null = not listed yet
+
+  Future<void> _refreshMics() async {
+    final list = await (widget.loadAudioInputs?.call() ?? Future.value(const <AudioInput>[]));
+    if (mounted) setState(() => _mics = list);
+  }
   late String gyroOrientation = widget.gyroOrientation;
   late bool gyroflow = widget.gyroflow;
   late bool lensCorrection = widget.lensCorrection;
@@ -189,6 +211,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       if (mounted) setState(() => _deviceInfo = m);
     });
     ProService.instance.addListener(_proChanged);
+    _refreshMics();
     ProService.instance.privacyOptionsRequired().then((v) {
       if (mounted) setState(() => _adChoices = v);
     }, onError: (_) {});
@@ -216,7 +239,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   List<_Category> get _categories => [
     _Category('Recording', Icons.fiber_manual_record_outlined,
         '${codec == 0 ? 'HEVC' : 'AV1'} 10-BIT · ${cropMode == 0 ? '16:9' : '4:3 OG'}', _recording),
-    _Category('Audio', Icons.mic_none, 'MIC ON', _audio),
+    _Category('Audio', Icons.mic_none, _audioSummary, _audio),
     _Category('Image & NR', Icons.photo_outlined,
         'SHARP ${_levels4[sharpening.clamp(0, 3)]} · ${oversampling ? 'HQ' : 'HQ OFF'} · TNR ${_levels4[_nrLevels.indexOf(temporalNr).clamp(0, 3)]}',
         _image, badge: widget.pendingCalibrations > 0),
@@ -495,10 +518,69 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _note('The recording itself is never affected: only what the screen shows.'),
   ];
 
-  List<Widget> _audio() => [
-    _settingRow('Microphone', 'Built-in microphone, recorded with every clip', const _Badge('ALWAYS ON')),
-    _note('Audio levels and microphone choice are planned.'),
-  ];
+  String get _audioSummary {
+    final mics = _mics ?? const <AudioInput>[];
+    final d = audioInput.resolve(mics);
+    final mic = audioInput.isAutomatic ? 'AUTO MIC' : (d == null ? 'MIC NOT CONNECTED' : d.kind.toUpperCase());
+    return '$mic · METERS ${const ['OFF', 'REC', 'ON'][audioMeters.clamp(0, 2)]}';
+  }
+
+  void _chooseMic(AudioInputChoice c) {
+    setState(() => audioInput = c);
+    widget.onAudioInputChanged?.call(c);
+  }
+
+  List<Widget> _audio() {
+    final mics = _mics;
+    final chosen = audioInput.resolve(mics ?? const []);
+    Widget pick(bool selected, VoidCallback onTap) =>
+        selected ? const _Badge('IN USE') : _button('USE', isRecording ? null : onTap, icon: Icons.mic);
+    return [
+      _sectionHeader('MICROPHONE'),
+      _settingRow(
+        'Automatic',
+        'The phone\'s choice: a plugged-in wired or USB mic, otherwise its own microphones (stereo)',
+        pick(audioInput.isAutomatic, () => _chooseMic(AudioInputChoice.automatic)),
+      ),
+      if (mics == null) _note('Looking for microphones…'),
+      for (final d in mics ?? const <AudioInput>[])
+        _settingRow(d.label, d.note, pick(!audioInput.isAutomatic && audioInput.matches(d), () => _chooseMic(AudioInputChoice.of(d)))),
+      if (!audioInput.isAutomatic && mics != null && chosen == null)
+        _note('Your chosen microphone (${audioInput.name.isEmpty ? audioInput.kind : audioInput.name}) is not connected: '
+            'the phone picks one until it is back.'),
+      _settingRow(
+        'Find microphones',
+        'Plugged a mic in or paired one? List them again',
+        _button('REFRESH', _refreshMics, icon: Icons.refresh),
+      ),
+      if (isRecording) _note('The microphone can be changed after this take.'),
+      const SizedBox(height: 10),
+      _sectionHeader('LEVELS'),
+      _settingRow(
+        'Audio Meters',
+        const [
+          'No meters',
+          'Meters under the record button while recording',
+          'Meters always: set your levels before a take (the phone shows its microphone-in-use dot)',
+        ][audioMeters.clamp(0, 2)],
+        Segmented(
+          options: const ['OFF', 'WHILE REC', 'ALWAYS'],
+          selected: audioMeters.clamp(0, 2),
+          onSelected: (i) {
+            setState(() => audioMeters = i);
+            widget.onAudioMetersChanged?.call(i);
+          },
+        ),
+      ),
+      if (widget.audioLevels != null && audioMeters == 2)
+        Padding(
+          padding: const EdgeInsets.symmetric(vertical: 6),
+          child: SizedBox(height: 34, child: AudioMeterBars(levels: widget.audioLevels!, horizontal: true)),
+        ),
+      _note('Peaks: green to -12 dB, amber to -6 dB, red above; CLIP means the sound was too loud and is distorted. '
+          'Aim for speech peaks around -12 dB. Audio is 48 kHz stereo AAC.'),
+    ];
+  }
 
   List<Widget> _image() => [
     _settingRow(
