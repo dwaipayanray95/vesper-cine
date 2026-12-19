@@ -35,8 +35,8 @@ def main() -> None:
         for shade in (1.0, 2.0):
             a, b = effective_ab(s, o, wb_gains=(1.8, 1.0, 1.5), shading_gain=shade)
             z = gat_forward(x, a, b)
-            rec32 = gat_inverse(z, a, b)
-            rec16 = gat_inverse(z.astype(np.float16).astype(np.float32), a, b)
+            rec32 = gat_inverse(z, a, b, exact=True)
+            rec16 = gat_inverse(z.astype(np.float16).astype(np.float32), a, b, exact=True)
             max_fp32 = max(max_fp32, float(np.max(np.abs(rec32 - x))))
             max_fp16 = max(max_fp16, float(np.max(np.abs(rec16 - x))))
     assert max_fp32 < 1e-4, f"GAT fp32 round-trip error too high: {max_fp32}"
