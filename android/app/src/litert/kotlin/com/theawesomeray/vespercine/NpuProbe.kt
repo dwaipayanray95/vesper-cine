@@ -4,24 +4,33 @@ import android.content.Context
 import android.os.Build
 import android.util.Log
 import com.google.ai.edge.litert.Accelerator
+import com.google.ai.edge.litert.BuiltinNpuAcceleratorProvider
 import com.google.ai.edge.litert.CompiledModel
 import com.google.ai.edge.litert.Environment
-import com.google.ai.edge.litert.LiteRtException
 import java.io.File
 import java.util.Locale
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.random.Random
 
 /**
- * LiteRT 2.3.0 Kotlin CompiledModel probe (runs on a dedicated background thread).
+ * NPU Probe (developer tool): times the tiny probe model on CPU, GPU and the
+ * NPU with the LiteRT Kotlin CompiledModel API, on its own thread.
  *
- * Note: com.google.ai.edge.litert:litert:2.3.0 and litert-api:2.3.0 do NOT ship
- * Prefab packages or C/C++ headers in their Maven AARs (only classes.jar +
- * libLiteRt.so / liblitert_jni.so). This probe therefore uses the real Kotlin
- * CompiledModel API directly.
+ * - CPU / GPU run the plain model `assets/npu/probe_<crop>.tflite`.
+ * - The NPU runs `assets/npu/probe_<crop>_tensor_g5.tflite`, compiled ahead of
+ *   time for the Pixel 10's Tensor G5 (tools/npu/compile_tensor.py; Tensor
+ *   chips cannot compile on the phone). The Google Tensor dispatch library
+ *   (Maven litert-npu-runtime-google-tensor) is packed into the APK and found
+ *   in nativeLibraryDir by BuiltinNpuAcceleratorProvider, so a sideloaded APK
+ *   can use the NPU: no Play AI Pack needed for this test.
+ * - GPU and NPU run with auto CPU fallback disabled, and every line reports
+ *   whether LiteRT says the whole model is accelerated, so a silent CPU
+ *   fallback (LiteRT issue #11251) cannot pass as an NPU number.
  */
 object NpuProbe {
     private const val TAG = "Vesper_NPU"
+    private const val DISPATCH_LIB = "libLiteRtDispatch_GoogleTensor.so"
 
     private fun percentile(sorted: List<Double>, p: Double): Double {
         if (sorted.isEmpty()) return 0.0
@@ -29,85 +38,108 @@ object NpuProbe {
         return sorted[idx]
     }
 
-    private fun runOneAccelerator(
-        context: Context,
-        assetPath: String?,
-        filePath: String?,
-        accel: Accelerator,
-        runs: Int,
-    ): Map<String, Any> {
+    /** Copies a Flutter asset to app storage once (LiteRT maps model files; APK assets may be compressed). */
+    private fun assetToFile(context: Context, name: String): File? {
+        val dir = File(context.filesDir, "npu").apply { mkdirs() }
+        val out = File(dir, name)
+        for (path in listOf("flutter_assets/assets/npu/$name", "npu/$name")) {
+            try {
+                context.assets.open(path).use { input ->
+                    val tmp = File(dir, "$name.part")
+                    tmp.outputStream().use { input.copyTo(it) }
+                    if (!tmp.renameTo(out)) { out.delete(); tmp.renameTo(out) }
+                }
+                return out
+            } catch (_: Throwable) {
+            }
+        }
+        return if (out.isFile) out else null
+    }
+
+    private fun runOne(context: Context, modelFile: File, accel: Accelerator, runs: Int): MutableMap<String, Any> {
         val label = accel.name
-        val initT0 = System.nanoTime()
+        val t0 = System.nanoTime()
         var env: Environment? = null
         var model: CompiledModel? = null
         return try {
-            env = Environment.create(context)
+            env = if (accel == Accelerator.NPU) {
+                Environment.create(context, BuiltinNpuAcceleratorProvider(context))
+            } else {
+                Environment.create(context)
+            }
             val opts = CompiledModel.Options(accel)
-            model = when {
-                filePath != null -> CompiledModel.create(filePath, opts, env)
-                assetPath != null -> CompiledModel.create(context.assets, assetPath, opts, env)
-                else -> throw IllegalArgumentException("No model file or asset provided")
-            }
-            val initMs = (System.nanoTime() - initT0) / 1e6
+            if (accel != Accelerator.CPU) opts.disableAutoFallbackToCpu()
+            model = CompiledModel.create(modelFile.absolutePath, opts, env)
+            val initMs = (System.nanoTime() - t0) / 1e6
+            val fully = try { model.isFullyAccelerated() } catch (_: Throwable) { null }
+            val nonCpu = try { model.isNonCpuFullyAccelerated() } catch (_: Throwable) { null }
 
-            val inputs = model.createInputBuffers(0)
-            val outputs = model.createOutputBuffers(0)
-            val inType = try { model.getInputTensorType("args_0", "serving_default") } catch (_: Throwable) {
-                try { model.getInputTensorType("0", "serving_default") } catch (_: Throwable) { null }
+            val inputs = model.createInputBuffers()
+            val outputs = model.createOutputBuffers()
+            val inType = listOf("input", "args_0").firstNotNullOfOrNull { name ->
+                try { model.getInputTensorType(name, "serving_default").toString() } catch (_: Throwable) { null }
+            } ?: "?"
+            // Realistic, non-zero input (a camera frame is never all zeros).
+            val rng = Random(7)
+            for (b in inputs) {
+                try {
+                    val n = b.readFloat().size
+                    b.writeFloat(FloatArray(n) { rng.nextFloat() })
+                } catch (_: Throwable) {
+                }
             }
-            val outType = try { model.getOutputTensorType("output_0", "serving_default") } catch (_: Throwable) {
-                try { model.getOutputTensorType("0", "serving_default") } catch (_: Throwable) { null }
-            }
-
-            // Warm-up run
-            model.run(inputs, outputs, 0)
-
+            model.run(inputs, outputs) // warm-up
             val n = max(1, runs)
-            val times = ArrayList<Double>(n)
+            val wall = ArrayList<Double>(n)
+            val native = ArrayList<Double>(n)
             for (i in 0 until n) {
-                val t0 = System.nanoTime()
-                model.run(inputs, outputs, 0)
-                times.add((System.nanoTime() - t0) / 1e6)
+                val s = System.nanoTime()
+                model.run(inputs, outputs)
+                wall.add((System.nanoTime() - s) / 1e6)
+                val nat = try { model.getLastNativeInferenceDurationNanoseconds() } catch (_: Throwable) { 0L }
+                if (nat > 0) native.add(nat / 1e6)
             }
+            // One end-to-end frame: write input, run, read output (what a frame costs without zero-copy).
+            val e2eStart = System.nanoTime()
+            for (b in inputs) {
+                try { b.writeFloat(FloatArray(b.readFloat().size)) } catch (_: Throwable) {}
+            }
+            model.run(inputs, outputs)
+            for (b in outputs) {
+                try { b.readFloat() } catch (_: Throwable) {}
+            }
+            val e2eMs = (System.nanoTime() - e2eStart) / 1e6
             inputs.forEach { try { it.close() } catch (_: Throwable) {} }
             outputs.forEach { try { it.close() } catch (_: Throwable) {} }
-            times.sort()
-            val medianMs = percentile(times, 0.50)
-            val p95Ms = percentile(times, 0.95)
-            val ioDesc = "${inType?.toString() ?: "unknown"} -> ${outType?.toString() ?: "unknown"}"
-            Log.i(
-                TAG,
-                String.format(
-                    Locale.US,
-                    "LiteRT probe [%s]: init=%.2f ms, median=%.2f ms, p95=%.2f ms, runs=%d, io=%s",
-                    label, initMs, medianMs, p95Ms, n, ioDesc,
-                ),
-            )
-            mapOf(
+            wall.sort()
+            native.sort()
+            val res = mutableMapOf<String, Any>(
                 "ok" to true,
                 "accelerator" to label,
                 "initMs" to initMs,
-                "medianMs" to medianMs,
-                "p95Ms" to p95Ms,
+                "medianMs" to percentile(wall, 0.5),
+                "p95Ms" to percentile(wall, 0.95),
+                "nativeMedianMs" to percentile(native, 0.5),
+                "e2eMs" to e2eMs,
                 "runs" to n,
-                "io" to ioDesc,
+                "io" to inType,
+                "fullyAccelerated" to (fully?.toString() ?: "?"),
+                "nonCpuFullyAccelerated" to (nonCpu?.toString() ?: "?"),
+                "model" to modelFile.name,
                 "error" to "",
             )
-        } catch (e: LiteRtException) {
-            Log.w(TAG, "LiteRT probe [$label] failed: ${e.message}")
-            mapOf("ok" to false, "accelerator" to label, "error" to (e.message ?: "LiteRtException"))
+            Log.i(TAG, String.format(Locale.US,
+                "NPU Probe [%s] %s: init %.1f ms, median %.2f ms, p95 %.2f ms, native %.2f ms, with copies %.2f ms, fully accelerated %s, non-CPU %s, io %s",
+                label, modelFile.name, initMs, res["medianMs"], res["p95Ms"], res["nativeMedianMs"], e2eMs,
+                res["fullyAccelerated"], res["nonCpuFullyAccelerated"], inType))
+            res
         } catch (t: Throwable) {
-            Log.w(TAG, "LiteRT probe [$label] error: ${t.message}")
-            mapOf("ok" to false, "accelerator" to label, "error" to (t.message ?: t.javaClass.simpleName))
+            Log.w(TAG, "NPU Probe [$label] ${modelFile.name} failed: ${t.javaClass.simpleName}: ${t.message}")
+            mutableMapOf("ok" to false, "accelerator" to label, "model" to modelFile.name,
+                "error" to "${t.javaClass.simpleName}: ${t.message ?: ""}".trim())
         } finally {
-            try {
-                model?.close()
-            } catch (_: Throwable) {
-            }
-            try {
-                env?.close()
-            } catch (_: Throwable) {
-            }
+            try { model?.close() } catch (_: Throwable) {}
+            try { env?.close() } catch (_: Throwable) {}
         }
     }
 
@@ -116,81 +148,58 @@ object NpuProbe {
         modelPath: String,
         runs: Int,
         cropMode: Int,
-        npuSdkEnabled: Boolean,
+        @Suppress("UNUSED_PARAMETER") npuSdkEnabled: Boolean,
         callback: (Map<String, Any>) -> Unit,
     ) {
         Thread({
             val soc = if (Build.VERSION.SDK_INT >= 31) Build.SOC_MODEL else Build.HARDWARE
-            val cropName = if (cropMode == 1) "4x3" else "16x9"
-            val defaultName = "probe_$cropName.tflite"
+            val crop = if (cropMode == 1) "4x3" else "16x9"
+            val n = min(max(runs, 1), 100)
+            val results = mutableListOf<Map<String, Any>>()
 
-            var filePath: String? = null
-            var assetPath: String? = null
-            var modelLabel = ""
-
-            if (modelPath.isNotBlank() && File(modelPath).isFile) {
-                filePath = modelPath
-                modelLabel = modelPath
-            } else {
-                val appFile = File(File(context.filesDir, "npu"), defaultName)
-                if (appFile.isFile) {
-                    filePath = appFile.absolutePath
-                    modelLabel = appFile.absolutePath
-                } else {
-                    val candidateAsset = "flutter_assets/assets/npu/$defaultName"
-                    val altAsset = "npu/$defaultName"
-                    assetPath = try {
-                        context.assets.open(candidateAsset).use { candidateAsset }
-                    } catch (_: Throwable) {
-                        try {
-                            context.assets.open(altAsset).use { altAsset }
-                        } catch (_: Throwable) {
-                            null
-                        }
-                    }
-                    if (assetPath != null) modelLabel = assetPath
-                }
-            }
-
-            if (filePath == null && assetPath == null) {
-                val msg = "No probe model found ($defaultName). Generate it with tools/npu/make_probe_model.py and place it in assets/npu/ or filesDir/npu/."
-                Log.w(TAG, msg)
-                callback(
-                    mapOf(
-                        "ok" to false,
-                        "litertEnabled" to true,
-                        "chip" to soc,
-                        "model" to "",
-                        "results" to emptyList<Map<String, Any>>(),
-                        "npuStatus" to if (npuSdkEnabled) "not run (missing model)" else "needs Tensor SDK access",
-                        "error" to msg,
-                    ),
-                )
+            val plain = if (modelPath.isNotBlank() && File(modelPath).isFile) File(modelPath)
+            else assetToFile(context, "probe_$crop.tflite")
+            if (plain == null) {
+                callback(mapOf("ok" to false, "litertEnabled" to true, "chip" to soc, "model" to "",
+                    "results" to results, "npuStatus" to "not run (no probe model in this build)",
+                    "error" to "No probe model found (assets/npu/probe_$crop.tflite)."))
                 return@Thread
             }
+            val cpu = runOne(context, plain, Accelerator.CPU, n)
+            results.add(cpu)
+            results.add(runOne(context, plain, Accelerator.GPU, n))
 
-            val results = mutableListOf<Map<String, Any>>()
-            results.add(runOneAccelerator(context, assetPath, filePath, Accelerator.CPU, min(runs, 100)))
-            results.add(runOneAccelerator(context, assetPath, filePath, Accelerator.GPU, min(runs, 100)))
-            val npuStatus = if (npuSdkEnabled) {
-                val npuRes = runOneAccelerator(context, assetPath, filePath, Accelerator.NPU, min(runs, 100))
-                results.add(npuRes)
-                if (npuRes["ok"] == true) "ran" else "failed: ${npuRes["error"]}"
-            } else {
-                "needs Tensor SDK access"
+            val dispatchPresent = File(context.applicationInfo.nativeLibraryDir, DISPATCH_LIB).isFile
+            val supported = try { BuiltinNpuAcceleratorProvider(context).isDeviceSupported() } catch (_: Throwable) { false }
+            val npuModel = assetToFile(context, "probe_${crop}_tensor_g5.tflite")
+            val npuStatus = when {
+                !dispatchPresent -> "not in this build (Google Tensor runtime missing from the APK)"
+                !supported -> "this phone's chip is not supported by the Google Tensor runtime ($soc)"
+                npuModel == null -> "no Tensor G5 compiled probe model in this build (tools/npu/compile_tensor.py)"
+                else -> {
+                    val npu = runOne(context, npuModel, Accelerator.NPU, n)
+                    val cpuMed = (cpu["medianMs"] as? Double) ?: 0.0
+                    val npuMed = (npu["medianMs"] as? Double) ?: 0.0
+                    // A "NPU" time close to the CPU time, or LiteRT saying parts run on the CPU, means it did not really use the NPU.
+                    val nearCpu = npu["ok"] == true && cpuMed > 0 && npuMed > 0.7 * cpuMed
+                    val partlyCpu = npu["nonCpuFullyAccelerated"] == "false"
+                    npu["probablyCpu"] = nearCpu || partlyCpu
+                    results.add(npu)
+                    if (npu["ok"] != true) "failed: ${npu["error"]}"
+                    else if (nearCpu || partlyCpu) "ran, but PROBABLY ON THE CPU (${if (partlyCpu) "LiteRT: not fully on the NPU" else "time close to the CPU"})"
+                    else "ran on the NPU"
+                }
             }
-
-            callback(
-                mapOf(
-                    "ok" to results.any { it["ok"] == true },
-                    "litertEnabled" to true,
-                    "chip" to soc,
-                    "model" to modelLabel,
-                    "results" to results,
-                    "npuStatus" to npuStatus,
-                    "error" to "",
-                ),
-            )
+            Log.i(TAG, "NPU Probe: chip $soc, dispatch library ${if (dispatchPresent) "present" else "missing"}, device supported $supported, NPU: $npuStatus")
+            callback(mapOf(
+                "ok" to results.any { it["ok"] == true },
+                "litertEnabled" to true,
+                "chip" to soc,
+                "model" to plain.name,
+                "results" to results,
+                "npuStatus" to npuStatus,
+                "error" to "",
+            ))
         }, "VesperNpuProbe").start()
     }
 }

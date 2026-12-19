@@ -671,17 +671,23 @@ class _CameraScreenState extends State<CameraScreen> with SingleTickerProviderSt
         if (item is Map) {
           final accel = item['accelerator'] ?? 'unknown';
           if (item['ok'] == true) {
-            final init = (item['initMs'] as num?)?.toStringAsFixed(2) ?? '-';
-            final med = (item['medianMs'] as num?)?.toStringAsFixed(2) ?? '-';
-            final p95 = (item['p95Ms'] as num?)?.toStringAsFixed(2) ?? '-';
-            final io = item['io'] ?? '';
-            lines.add('$accel: init $init ms, median $med ms, p95 $p95 ms ($io)');
+            String ms(String k, [int d = 2]) => (item[k] as num?)?.toStringAsFixed(d) ?? '-';
+            final accelerated = item['nonCpuFullyAccelerated'] == 'true'
+                ? 'fully on $accel'
+                : item['nonCpuFullyAccelerated'] == 'false'
+                ? 'NOT fully on $accel'
+                : '';
+            lines.add('$accel: median ${ms('medianMs')} ms, p95 ${ms('p95Ms')} ms, '
+                'with copies ${ms('e2eMs')} ms, init ${ms('initMs', 0)} ms'
+                '${accelerated.isEmpty || accel == 'CPU' ? '' : ' ($accelerated)'}'
+                '${item['probablyCpu'] == true ? ' - PROBABLY CPU' : ''}');
           } else {
             lines.add('$accel: failed (${item['error'] ?? 'unknown error'})');
           }
         }
       }
-      lines.add('NPU: ${kRes?['npuStatus'] ?? 'needs Tensor SDK access'}');
+      lines.add('NPU: ${kRes?['npuStatus'] ?? 'not available in this build'}');
+      lines.add('Budget per frame: ${(1000 / _fps).toStringAsFixed(1)} ms at ${_fps.toStringAsFixed(_fps % 1 == 0 ? 0 : 2)} fps');
       final err = kRes?['error'] as String?;
       if (err != null && err.isNotEmpty) {
         lines.add('Note: $err');

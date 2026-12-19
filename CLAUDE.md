@@ -111,6 +111,12 @@ Release builds shrink code with R8 (Flutter turns it on; AGP 9 = full mode); pro
 - Not tested on a phone yet: USB/Bluetooth mics, whether the recorder's 48 kHz stereo check rejects some USB/BT mics (then the take has no audio: check `Microphone opened with unexpected format`).
 - Encoder log (`Encoder:` lines) now also lists `video/apv` encoders and the 2160p frame-rate limit of each encoder.
 
+## NPU (0.31–0.32)
+- Plan and status: `docs/NPU_PLAN.md`. Phase 1A (NPU Probe, `tools/npu/`) is on main; the GPU<->NPU frame path is on branch `npu/phase-1b` (paused; its pipelined overlap test still fails: used 3/10, 201-code mismatch).
+- LiteRT **2.5.0** Kotlin API only (Maven AARs have no C/C++ headers). Profile builds pack `litert`, `litert-gpu` and `litert-npu-runtime-google-tensor` (`-PenableLiteRt` / `-PenableLiteRtNpu`, default = profile build) and extract native libs; release builds have none of it (`src/noLitert` stub).
+- Tensor NPU models must be compiled on a computer (`tools/npu/compile_tensor.py`, needs the owner's private Tensor SDK beta file via `GOOGLE_TENSOR_SDK_BETA`; never commit it) with the same LiteRT version as the app. Phone test guide: `docs/NPU_TESTING.md`.
+- **minSdk 31 (Android 12+) since 0.32.0** (owner's decision).
+
 ## Next up
 Owner's priorities (7 Oct): 1. public release (Play Store); 2. other phones: self-calibration in the app + per-model profiles that load automatically; 3. monetisation; 4. 4K/UHD and Gyroflow.
 - 4K/UHD output (engine `resolution` setting exists but upsamples the quad image; not in the UI). Needs a full-res path and GPU headroom — get a fresh on-device benchmark first.

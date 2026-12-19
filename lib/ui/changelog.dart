@@ -7,6 +7,10 @@ class ChangelogEntry {
 }
 
 const changelog = <ChangelogEntry>[
+  ChangelogEntry('0.32.0', [
+    'Vesper Cine now needs Android 12 or newer',
+    'Developer builds: NPU Probe times a small AI model on the CPU, the GPU and the Pixel 10\'s AI chip (NPU), and warns if the "NPU" result actually ran on the CPU. Your video is not changed',
+  ]),
   ChangelogEntry('0.31.0', [
     'Developer builds: new NPU Probe tool (Settings › Developer) using LiteRT 2.3.0 Kotlin CompiledModel to measure model latency on CPU and GPU (NPU reports "needs Tensor SDK access" until enabled)',
     'Device check now shows an informational NPU line (available / not detected + chip name); never blocks any phone',

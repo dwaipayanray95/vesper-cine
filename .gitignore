@@ -50,3 +50,7 @@ app.*.map.json
 upload*.jks
 *.keystore
 key.properties
+
+# Google Tensor SDK compiler (owner-licensed beta, ~350 MB): never commit
+litert_plugin_compiler*.tar.gz
+**/google_tensor_ml_sdk/

@@ -13,13 +13,24 @@ plugins {
 val firebaseIsReal = !file("google-services.json").readText().contains("vesper-placeholder")
 
 val isProfileBuild = gradle.startParameter.taskNames.any { it.contains("Profile", ignoreCase = true) }
+// LiteRT (NPU Probe, later NPU noise reduction): on by default in profile (test) builds only.
+// enableLiteRtNpu also packs the Google Tensor NPU runtime (public Maven since LiteRT 2.3.0) into
+// the APK, so a sideloaded test APK can use the Pixel 10's NPU; it follows enableLiteRt.
 val enableLiteRt = (project.findProperty("enableLiteRt") as? String)?.toBoolean() ?: isProfileBuild
-val enableLiteRtNpu = (project.findProperty("enableLiteRtNpu") as? String)?.toBoolean() == true
+val enableLiteRtNpu = (project.findProperty("enableLiteRtNpu") as? String)?.toBoolean() ?: enableLiteRt
+// Must match the ai-edge-litert Python packages that compile the NPU models (tools/npu/compile_tensor.py).
+val liteRtVersion = "2.5.0"
 
 android {
     namespace = "com.theawesomeray.vespercine"
     compileSdk = flutter.compileSdkVersion
     ndkVersion = flutter.ndkVersion
+
+    // The NPU runtime is found by LiteRT in nativeLibraryDir (BuiltinNpuAcceleratorProvider), which
+    // stays empty when native libraries are kept uncompressed inside the APK (the default): extract them on install.
+    if (enableLiteRtNpu) {
+        packaging { jniLibs { useLegacyPackaging = true } }
+    }
 
     sourceSets.getByName("main").kotlin.srcDir(
         if (enableLiteRt || enableLiteRtNpu) "src/litert/kotlin" else "src/noLitert/kotlin"
@@ -37,7 +48,8 @@ android {
 
     defaultConfig {
         applicationId = "com.theawesomeray.vespercine"
-        minSdk = 30
+        // Android 12+ (owner's decision, Dec 2026): LiteRT's NPU runtime and Play AI Packs need API 31.
+        minSdk = 31
         targetSdk = flutter.targetSdkVersion
         versionCode = flutter.versionCode
         versionName = flutter.versionName
@@ -118,19 +130,14 @@ dependencies {
     // FileProvider (Send calibration, 0.29.0); Gradle picks the newest version already pulled in.
     implementation("androidx.core:core:1.12.0")
 
-    // LiteRT CPU/GPU runtime (public Maven artifact) is separate from the Google Tensor
-    // NPU runtime (beta, opt-in via -PenableLiteRtNpu=true).
-    // Note: com.google.ai.edge.litert:litert:2.3.0 and litert-api:2.3.0 do NOT ship Prefab
-    // or C/C++ headers, only the Kotlin CompiledModel API (src/litert/kotlin/NpuProbe.kt)
-    // and libLiteRt.so / liblitert_jni.so.
-    // Default ON for profile builds so the Developer NPU Probe can benchmark real
-    // .tflite models on CPU and GPU; opt out with -PenableLiteRt=false.
+    // LiteRT: Kotlin CompiledModel API + CPU runtime (litert), GPU accelerator (litert-gpu) and the
+    // Google Tensor NPU dispatch library (litert-npu-runtime-google-tensor). The Maven AARs ship no
+    // C/C++ headers or Prefab, so the app uses the Kotlin API (src/litert/kotlin/NpuProbe.kt).
     if (enableLiteRt || enableLiteRtNpu) {
-        implementation("com.google.ai.edge.litert:litert:2.3.0")
+        implementation("com.google.ai.edge.litert:litert:$liteRtVersion")
+        implementation("com.google.ai.edge.litert:litert-gpu:$liteRtVersion")
     }
-    // TODO(npu-phase-1a): Enable once the owner has signed up for the Google Tensor SDK beta
-    // (https://developers.google.com/edge/litert/next/npu). Pass -PenableLiteRtNpu=true.
     if (enableLiteRtNpu) {
-        implementation("com.google.ai.edge.litert:litert-npu-runtime-google-tensor:2.3.0")
+        implementation("com.google.ai.edge.litert:litert-npu-runtime-google-tensor:$liteRtVersion")
     }
 }

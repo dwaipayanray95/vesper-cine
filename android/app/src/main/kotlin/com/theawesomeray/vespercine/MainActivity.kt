@@ -245,13 +245,8 @@ class MainActivity : FlutterActivity() {
                     val modelPath = call.argument<String>("modelPath") ?: ""
                     val runs = call.argument<Int>("runs") ?: 100
                     val cropMode = call.argument<Int>("cropMode") ?: 0
-                    val npuSdkEnabled = try {
-                        Class.forName("com.google.ai.edge.litert.BuiltinNpuAcceleratorProvider")
-                        false // Public litert-api ships the interface/stub; Tensor runtime is opt-in via enableLiteRtNpu.
-                    } catch (_: Throwable) {
-                        false
-                    }
-                    NpuProbe.runProbe(this, modelPath, runs, cropMode, npuSdkEnabled) { payload ->
+                    // NpuProbe itself checks for the Google Tensor runtime and the compiled model.
+                    NpuProbe.runProbe(this, modelPath, runs, cropMode, true) { payload ->
                         runOnUiThread { result.success(payload) }
                     }
                 }
