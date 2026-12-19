@@ -58,6 +58,7 @@ struct NpuResult {
     int inIdx = -1;
     int outIdx = -1;
     double latencyMs = 0.0;
+    std::chrono::steady_clock::time_point completedAt{};
 };
 
 // Dedicated worker thread for NPU / LiteRT inference.
@@ -123,6 +124,9 @@ public:
     // Callback invoked on the NPU worker thread whenever a job completes
     // (used by VulkanEngine's pipelined submit thread to wake without polling).
     void setOnCompleteCallback(std::function<void()> cb);
+
+    // Non-destructive check for whether a result for `frameId` is already queued.
+    bool hasResult(uint64_t frameId) const;
 
     // Non-blocking check for a specific `frameId`.
     // Returns true if `frameId` was found and popped into `out`.
@@ -208,7 +212,7 @@ private:
     std::atomic<int> delayEvery_{1};
 
     std::thread worker_;
-    std::mutex mutex_;
+    mutable std::mutex mutex_;
     std::condition_variable cv_;
     std::condition_variable readyCv_;
     std::function<void()> onComplete_;

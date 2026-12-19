@@ -7,8 +7,12 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdarg>
 #include <cstdio>
+#include <deque>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 // --- Host stand-ins for the Android-only symbols the engine links against ---
@@ -861,47 +865,142 @@ int main() {
             check(usedMix > 0 && lateMix > 0, "NPU NR mixed pattern exercises both NPU and fallback paths",
                   (usedMix > 0 && lateMix > 0) ? 1.0 : 0.0, 1.0);
 
-            // 5. Overlap + submit-thread non-blocking test:
-            //    Explicit frame budget = 120 ms, NPU delay = 0.8 * budget (96 ms),
-            //    using the REAL Stage-1-completion-relative deadline formula.
-            //    With pipelining, >= 90% of frames take the NPU path and the submit
-            //    thread never blocks inside a single wait call >= 2 ms.
+            // 5. True pipelined overlap + event-driven lag test:
+            //    Feeds frames at camera cadence WITHOUT waiting for each frame's
+            //    output before submitting the next, collecting encoded outputs in
+            //    FIFO order on a separate thread (just like the real encoder).
+            //    Budget = 160 ms (above lavapipe ~110 ms/frame), NPU delay = 0.8x (128 ms).
             constexpr int kOverlapFrames = 10;
-            constexpr double kOverlapBudgetMs = 120.0;
-            constexpr int kOverlapDelayMs = 96; // 0.8 * kOverlapBudgetMs
+            constexpr double kOverlapBudgetMs = 160.0;
+            constexpr int kOverlapDelayMs = 128; // 0.8 * kOverlapBudgetMs
+            const size_t p010Elems = static_cast<size_t>(OUT_W) * OUT_H * 3 / 2;
+
+            // Pre-generate noisy raw frames once so CPU scene generation doesn't skew cadence.
+            std::vector<std::vector<uint8_t>> streamRaws;
+            streamRaws.reserve(kOverlapFrames);
+            for (int f = 0; f < kOverlapFrames; ++f) {
+                streamRaws.push_back(makeNoisyRaw10(NpuPan(f * 12), 400 + f));
+            }
+
+            auto runStreamPipelined = [&](const FrameParams& fp, double cadenceMs,
+                                          std::vector<std::vector<uint16_t>>& outFrames,
+                                          int& dropped, double& wallMs) {
+                outFrames.assign(kOverlapFrames, {});
+                dropped = 0;
+                std::mutex qMx;
+                std::condition_variable qCv;
+                std::deque<std::pair<int, int>> q; // (frameIndex, encoderSlot)
+                bool producerDone = false;
+
+                std::thread collector([&] {
+                    for (;;) {
+                        std::pair<int, int> item{-1, -1};
+                        {
+                            std::unique_lock<std::mutex> lk(qMx);
+                            qCv.wait(lk, [&] { return producerDone || !q.empty(); });
+                            if (q.empty()) return;
+                            item = q.front();
+                            q.pop_front();
+                        }
+                        size_t sz = 0;
+                        const uint8_t* ptr = gpu.waitEncoderFrame(item.second, &sz);
+                        if (ptr && sz >= p010Elems * sizeof(uint16_t)) {
+                            const auto* y = reinterpret_cast<const uint16_t*>(ptr);
+                            outFrames[item.first].assign(y, y + p010Elems);
+                        }
+                        gpu.releaseEncoderFrame(item.second);
+                    }
+                });
+
+                const auto tStart = std::chrono::steady_clock::now();
+                for (int f = 0; f < kOverlapFrames; ++f) {
+                    const auto target = tStart + std::chrono::microseconds(
+                        static_cast<int64_t>(f * cadenceMs * 1000.0));
+                    std::this_thread::sleep_until(target);
+                    FrameInput fi;
+                    fi.raw = streamRaws[f].data();
+                    fi.rawSize = streamRaws[f].size();
+                    fi.params = fp;
+                    fi.params.flags[0] = 1;
+                    int slot = -1;
+                    if (gpu.processFrame(fi, &slot) && slot >= 0) {
+                        std::lock_guard<std::mutex> lk(qMx);
+                        q.emplace_back(f, slot);
+                        qCv.notify_one();
+                    } else {
+                        ++dropped;
+                    }
+                }
+                {
+                    std::lock_guard<std::mutex> lk(qMx);
+                    producerDone = true;
+                }
+                qCv.notify_all();
+                collector.join();
+                wallMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tStart).count();
+            };
+
             gpu.setNpuDeadlineMsOverride(-1.0);
             gpu.setFrameBudgetMs(kOverlapBudgetMs);
             gpu.npuRunner().setArtificialDelayMs(0);
-            gpu.setExperiments(0);
-            const auto tNormWall0 = std::chrono::steady_clock::now();
-            for (int f = 0; f < kOverlapFrames; ++f) {
-                ok = runFrame(gpu, makeNoisyRaw10(NpuPan(f * 12), 400 + f), panP, nullptr, tmp) && ok;
-            }
-            const double normWallMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tNormWall0).count();
 
-            gpu.resetMaxSubmitWaitMs();
+            // Reference: normal path with chroma NR off, fed at the same cadence.
+            std::vector<std::vector<uint16_t>> refNoChromaFrames, normalFrames, ovFrames;
+            int refDrops = 0, normDrops = 0, ovDrops = 0;
+            double refWallMs = 0, normWallMs = 0, ovWallMs = 0;
+
+            gpu.setExperiments(0);
+            runFrame(gpu, raw, baseParams(0), nullptr, tmp);
+            runStreamPipelined(panPNoChroma, kOverlapBudgetMs, refNoChromaFrames, refDrops, refWallMs);
+
+            runFrame(gpu, raw, baseParams(0), nullptr, tmp);
+            runStreamPipelined(panP, kOverlapBudgetMs, normalFrames, normDrops, normWallMs);
+
+            gpu.resetLagStats();
             const uint64_t usedBeforeOv = gpu.npuUsedFrames();
             const uint64_t lateBeforeOv = gpu.npuLateFrames();
             gpu.npuRunner().setArtificialDelayMs(kOverlapDelayMs);
             gpu.setExperiments(VulkanEngine::kExpNpuNr);
-            const auto tOvWall0 = std::chrono::steady_clock::now();
-            for (int f = 0; f < kOverlapFrames; ++f) {
-                ok = runFrame(gpu, makeNoisyRaw10(NpuPan(f * 12), 400 + f), panP, nullptr, tmp) && ok;
-            }
-            const double ovWallMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tOvWall0).count();
+            runFrame(gpu, raw, baseParams(0), nullptr, tmp);
+            runStreamPipelined(panP, kOverlapBudgetMs, ovFrames, ovDrops, ovWallMs);
+
             const uint64_t usedOv = gpu.npuUsedFrames() - usedBeforeOv;
             const uint64_t lateOv = gpu.npuLateFrames() - lateBeforeOv;
-            const double maxWaitMs = gpu.maxSubmitWaitMs();
+            double s1Med = 0, s1Max = 0, s2Med = 0, s2Max = 0;
+            gpu.getLagStats(&s1Med, &s1Max, &s2Med, &s2Max);
             const double normFps = (kOverlapFrames * 1000.0) / std::max(normWallMs, 1e-3);
             const double ovFps = (kOverlapFrames * 1000.0) / std::max(ovWallMs, 1e-3);
-            std::printf("  NPU NR overlap (budget %.0f ms, delay %d ms): used=%llu/%d, late=%llu, fps %.1f vs normal %.1f, max submit wait %.2f ms\n",
+
+            int maxOvDiff = 0;
+            int collected = 0;
+            for (int f = 0; f < kOverlapFrames; ++f) {
+                if (ovFrames[f].empty() || refNoChromaFrames[f].empty()) continue;
+                ++collected;
+                int dNpu = maxDiff(ovFrames[f], refNoChromaFrames[f]);
+                int dFb = maxDiff(ovFrames[f], normalFrames[f]);
+                maxOvDiff = std::max(maxOvDiff, std::min(dNpu, dFb));
+            }
+
+            std::printf("  NPU NR overlap (budget %.0f ms, delay %d ms): used=%llu/%d, late=%llu, drops=%d/%d, fps %.1f vs normal %.1f, max diff=%d codes\n",
                         kOverlapBudgetMs, kOverlapDelayMs,
                         static_cast<unsigned long long>(usedOv), kOverlapFrames,
-                        static_cast<unsigned long long>(lateOv), ovFps, normFps, maxWaitMs);
+                        static_cast<unsigned long long>(lateOv), ovDrops, normDrops,
+                        ovFps, normFps, maxOvDiff);
+            std::printf("  NPU NR submit lag: stage1 median=%.2f ms max=%.2f ms | stage2 median=%.2f ms max=%.2f ms\n",
+                        s1Med, s1Max, s2Med, s2Max);
+
             check(usedOv * 10 >= static_cast<uint64_t>(kOverlapFrames) * 9,
                   "NPU NR overlap: >= 90% frames take NPU path at 0.8x budget delay",
                   static_cast<double>(usedOv), static_cast<double>(kOverlapFrames));
-            check(maxWaitMs < 2.0, "NPU NR submit thread max single wait < 2.0 ms", maxWaitMs, 2.0);
+            check(ovFps >= 0.90 * normFps,
+                  "NPU NR overlap: throughput >= 90% of normal path at camera cadence",
+                  ovFps, 0.90 * normFps);
+            check(collected == kOverlapFrames && maxOvDiff <= 1,
+                  "NPU NR overlap: all frames in order and match per-frame expectation (<= 1 code)",
+                  maxOvDiff, 1.0);
+            check(s1Med < 2.0 && s1Max < 20.0 && s2Med < 2.0 && s2Max < 20.0,
+                  "NPU NR event-driven submit lag (median < 2 ms, max < 20 ms)",
+                  std::max(s1Max, s2Max), 20.0);
 
             // Reset test hooks.
             gpu.npuRunner().setArtificialDelayMs(0);

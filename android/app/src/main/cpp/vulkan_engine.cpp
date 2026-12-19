@@ -464,20 +464,77 @@ void VulkanEngine::drainAll() {
 
 void VulkanEngine::startSubmitThread() {
     if (submitThread_.joinable()) return;
+    {
+        std::lock_guard<std::mutex> fk(fenceMutex_);
+        fenceStop_ = false;
+        stage1WaitQueue_.clear();
+        stage1DoneQueue_.clear();
+    }
     submitStop_ = false;
     npuRunner_.setOnCompleteCallback([this] { submitCv_.notify_all(); });
+    fenceWaiterThread_ = std::thread([this] { fenceWaiterLoop(); });
     submitThread_ = std::thread([this] { submitLoop(); });
 }
 
 void VulkanEngine::stopSubmitThread() {
-    if (!submitThread_.joinable()) return;
-    npuRunner_.setOnCompleteCallback(nullptr);
-    {
-        std::lock_guard<std::mutex> lk(submitMutex_);
-        submitStop_ = true;
+    if (submitThread_.joinable()) {
+        npuRunner_.setOnCompleteCallback(nullptr);
+        {
+            std::lock_guard<std::mutex> lk(submitMutex_);
+            submitStop_ = true;
+        }
+        submitCv_.notify_all();
+        submitThread_.join();
     }
-    submitCv_.notify_all();
-    submitThread_.join();
+    if (fenceWaiterThread_.joinable()) {
+        {
+            std::lock_guard<std::mutex> fk(fenceMutex_);
+            fenceStop_ = true;
+        }
+        fenceCv_.notify_all();
+        fenceWaiterThread_.join();
+    }
+}
+
+void VulkanEngine::resetLagStats() {
+    std::lock_guard<std::mutex> lk(lagMutex_);
+    stage1Lags_.clear();
+    stage2Lags_.clear();
+}
+
+void VulkanEngine::getLagStats(double* s1MedMs, double* s1MaxMs, double* s2MedMs, double* s2MaxMs) const {
+    auto summarize = [](std::vector<double> v, double* med, double* mx) {
+        if (v.empty()) {
+            if (med) *med = 0.0;
+            if (mx) *mx = 0.0;
+            return;
+        }
+        std::sort(v.begin(), v.end());
+        if (med) *med = v[v.size() / 2];
+        if (mx) *mx = v.back();
+    };
+    std::lock_guard<std::mutex> lk(lagMutex_);
+    summarize(stage1Lags_, s1MedMs, s1MaxMs);
+    summarize(stage2Lags_, s2MedMs, s2MaxMs);
+}
+
+void VulkanEngine::fenceWaiterLoop() {
+    for (;;) {
+        Stage1WaitItem item;
+        {
+            std::unique_lock<std::mutex> fk(fenceMutex_);
+            fenceCv_.wait(fk, [&] { return fenceStop_ || !stage1WaitQueue_.empty(); });
+            if (fenceStop_ && stage1WaitQueue_.empty()) return;
+            item = stage1WaitQueue_.front();
+            stage1WaitQueue_.pop_front();
+        }
+        vkWaitForFences(device_, 1, &item.fence, VK_TRUE, UINT64_MAX);
+        {
+            std::lock_guard<std::mutex> fk(fenceMutex_);
+            stage1DoneQueue_.push_back(item.frameId);
+        }
+        submitCv_.notify_all();
+    }
 }
 
 void VulkanEngine::flushSubmits() {
@@ -599,9 +656,11 @@ void VulkanEngine::submitLoop() {
     };
     std::deque<InFlightFrame> inFlight;
 
-    auto recordWait = [&](double ms) {
-        double prev = maxSubmitWaitMs_.load();
-        while (ms > prev && !maxSubmitWaitMs_.compare_exchange_weak(prev, ms)) {}
+    auto recordLag = [&](std::vector<double>& vec, double ms) {
+        if (ms < 0.0) ms = 0.0;
+        std::lock_guard<std::mutex> lk(lagMutex_);
+        if (vec.size() >= 1024) vec.erase(vec.begin());
+        vec.push_back(ms);
     };
 
     auto submitCb = [&](VkCommandBuffer cb, VkFence fence, const char* what) -> bool {
@@ -618,26 +677,57 @@ void VulkanEngine::submitLoop() {
         return ok;
     };
 
+    auto drainStage1Done = [&](std::vector<uint64_t>& out) {
+        std::lock_guard<std::mutex> fk(fenceMutex_);
+        while (!stage1DoneQueue_.empty()) {
+            out.push_back(stage1DoneQueue_.front());
+            stage1DoneQueue_.pop_front();
+        }
+    };
+
+    std::vector<uint64_t> doneIds;
+    doneIds.reserve(8);
+
     for (;;) {
-        // Step A: wait/wake without blocking on GPU fences or NPU inference.
+        // Step A: drain any queued jobs; block event-driven ONLY when nothing is ready
+        // (no timeout unless the front frame is waiting on an NPU deadline).
         std::vector<SubmitJob> newJobs;
         {
             std::unique_lock<std::mutex> lk(submitMutex_);
-            if (inFlight.empty() && submitJobs_.empty()) {
-                submitInFlight_ = false;
-                submitBusy_ = false;
-                submitCv_.notify_all();
-                submitCv_.wait(lk, [&] { return submitStop_ || !submitJobs_.empty(); });
-                if (submitStop_ && submitJobs_.empty()) return;
-            } else if (submitJobs_.empty()) {
-                // Active in-flight frames: bounded 500 us wait woken immediately by
-                // new jobs or the NpuRunner completion callback.
-                const auto wt0 = Clock::now();
-                submitCv_.wait_for(lk, std::chrono::microseconds(500), [&] {
-                    return submitStop_ || !submitJobs_.empty();
-                });
-                recordWait(msSince(wt0));
+            auto hasWork = [&] {
+                if (submitStop_ || !submitJobs_.empty()) return true;
+                {
+                    std::lock_guard<std::mutex> fk(fenceMutex_);
+                    if (!stage1DoneQueue_.empty()) return true;
+                }
+                if (!inFlight.empty()) {
+                    const auto& front = inFlight.front();
+                    if (front.state == FrameState::NormalPending) return true;
+                    if (front.state == FrameState::NpuRunning) {
+                        if (Clock::now() >= front.deadline) return true;
+                        if (npuRunner_.hasResult(front.job.npuFrameId)) return true;
+                    }
+                }
+                return false;
+            };
+            if (!hasWork()) {
+                if (!inFlight.empty() && inFlight.front().state == FrameState::NpuRunning) {
+                    const auto dl = inFlight.front().deadline;
+                    submitCv_.wait_until(lk, dl, [&] {
+                        return submitStop_ || !submitJobs_.empty() || !stage1DoneQueue_.empty();
+                    });
+                } else {
+                    if (inFlight.empty()) {
+                        submitInFlight_ = false;
+                        submitBusy_ = false;
+                        submitCv_.notify_all();
+                    }
+                    submitCv_.wait(lk, [&] {
+                        return submitStop_ || !submitJobs_.empty() || !stage1DoneQueue_.empty();
+                    });
+                }
             }
+            if (submitStop_ && submitJobs_.empty() && inFlight.empty()) return;
             submitBusy_ = true;
             while (!submitJobs_.empty()) {
                 newJobs.push_back(submitJobs_.front());
@@ -646,70 +736,80 @@ void VulkanEngine::submitLoop() {
         }
 
         // Step B: enqueue new jobs. For two-stage frames, submit Stage 1 IMMEDIATELY
-        // so frame N+1 runs on the GPU while frame N is on the NPU.
+        // so frame N+1 runs on the GPU while frame N is on the NPU, and hand the
+        // Stage 1 fence to the dedicated fence-waiter thread (zero polling).
         for (const auto& job : newJobs) {
             if (!job.twoStage) {
                 inFlight.push_back(InFlightFrame{job, FrameState::NormalPending, {}, {}});
             } else {
+                const auto s1SubmitAt = Clock::now();
+                if (job.queuedAt.time_since_epoch().count() != 0) {
+                    recordLag(stage1Lags_, std::chrono::duration<double, std::milli>(s1SubmitAt - job.queuedAt).count());
+                }
                 const bool s1Ok = submitCb(job.cb, job.stage1Fence, "Stage 1");
                 InFlightFrame f;
                 f.job = job;
-                f.state = s1Ok ? FrameState::Stage1Submitted : FrameState::NpuRunning;
-                if (!s1Ok) {
-                    // Stage 1 failed: fall back immediately in Stage 2.
-                    f.stage1DoneAt = Clock::now();
-                    f.deadline = f.stage1DoneAt;
+                if (s1Ok) {
+                    f.state = FrameState::Stage1Submitted;
+                    {
+                        std::lock_guard<std::mutex> fk(fenceMutex_);
+                        stage1WaitQueue_.push_back(Stage1WaitItem{job.stage1Fence, job.npuFrameId});
+                    }
+                    fenceCv_.notify_one();
+                } else {
+                    f.state = FrameState::NpuRunning;
+                    f.stage1DoneAt = s1SubmitAt;
+                    f.deadline = s1SubmitAt;
                 }
                 inFlight.push_back(f);
             }
         }
         submitInFlight_ = !inFlight.empty();
 
-        // Step C: non-blocking poll of EVERY Stage1Submitted frame. When its Stage 1
-        // fence completes, start its NPU job and measure deadline from Stage 1 done.
-        for (auto& f : inFlight) {
-            if (f.state != FrameState::Stage1Submitted) continue;
-            const auto ft0 = Clock::now();
-            VkResult fr = vkGetFenceStatus(device_, f.job.stage1Fence);
-            recordWait(msSince(ft0));
-            if (fr != VK_SUCCESS) continue;
+        // Step C: process Stage 1 completions delivered by the fence-waiter thread.
+        doneIds.clear();
+        drainStage1Done(doneIds);
+        for (uint64_t id : doneIds) {
+            for (auto& f : inFlight) {
+                if (f.state != FrameState::Stage1Submitted || f.job.npuFrameId != id) continue;
+                f.stage1DoneAt = Clock::now();
+                const double overrideMs = npuDeadlineMsOverride_.load();
+                const double budgetMs = overrideMs >= 0.0
+                    ? overrideMs
+                    : std::max(0.0, frameBudgetMs_.load() - stage2GpuMs_.load() - 2.0);
+                f.deadline = f.stage1DoneAt + std::chrono::microseconds(
+                    static_cast<int64_t>(std::max(0.0, budgetMs) * 1000.0));
 
-            f.stage1DoneAt = Clock::now();
-            const double overrideMs = npuDeadlineMsOverride_.load();
-            const double budgetMs = overrideMs >= 0.0
-                ? overrideMs
-                : std::max(0.0, frameBudgetMs_.load() - stage2GpuMs_.load() - 2.0);
-            f.deadline = f.stage1DoneAt + std::chrono::microseconds(
-                static_cast<int64_t>(std::max(0.0, budgetMs) * 1000.0));
-
-            NpuBufferView inV{}, outV{};
-            bool submittedToNpu = false;
-            {
-                std::lock_guard<std::mutex> lk(npuMutex_);
-                drainNpuResultsLocked();
-                if (f.job.npuInIdx >= 0 && f.job.npuInIdx < kNpuBufCount &&
-                    f.job.npuOutIdx >= 0 && f.job.npuOutIdx < kNpuBufCount) {
-                    npuInBufs_[f.job.npuInIdx].state = NpuInState::NpuOwned;
-                    npuOutBufs_[f.job.npuOutIdx].state = NpuOutState::NpuOwned;
-                    npuOutBufs_[f.job.npuOutIdx].frameId = f.job.npuFrameId;
-                    inV = {npuInBufs_[f.job.npuInIdx].ahb, npuInBufs_[f.job.npuInIdx].vk.mapped,
-                           static_cast<size_t>(npuInBufs_[f.job.npuInIdx].vk.size)};
-                    outV = {npuOutBufs_[f.job.npuOutIdx].ahb, npuOutBufs_[f.job.npuOutIdx].vk.mapped,
-                            static_cast<size_t>(npuOutBufs_[f.job.npuOutIdx].vk.size)};
-                    submittedToNpu = true;
-                }
-            }
-            if (submittedToNpu) {
-                if (!npuRunner_.submit(f.job.npuFrameId, f.job.npuInIdx, f.job.npuOutIdx,
-                                       inV, outV, f.job.npuW, f.job.npuH, f.job.npuCh)) {
+                NpuBufferView inV{}, outV{};
+                bool submittedToNpu = false;
+                {
                     std::lock_guard<std::mutex> lk(npuMutex_);
-                    releaseNpuResultLocked(NpuResult{f.job.npuFrameId, f.job.npuInIdx, f.job.npuOutIdx, 0.0});
-                    f.deadline = f.stage1DoneAt; // force immediate fallback
+                    drainNpuResultsLocked();
+                    if (f.job.npuInIdx >= 0 && f.job.npuInIdx < kNpuBufCount &&
+                        f.job.npuOutIdx >= 0 && f.job.npuOutIdx < kNpuBufCount) {
+                        npuInBufs_[f.job.npuInIdx].state = NpuInState::NpuOwned;
+                        npuOutBufs_[f.job.npuOutIdx].state = NpuOutState::NpuOwned;
+                        npuOutBufs_[f.job.npuOutIdx].frameId = f.job.npuFrameId;
+                        inV = {npuInBufs_[f.job.npuInIdx].ahb, npuInBufs_[f.job.npuInIdx].vk.mapped,
+                               static_cast<size_t>(npuInBufs_[f.job.npuInIdx].vk.size)};
+                        outV = {npuOutBufs_[f.job.npuOutIdx].ahb, npuOutBufs_[f.job.npuOutIdx].vk.mapped,
+                                static_cast<size_t>(npuOutBufs_[f.job.npuOutIdx].vk.size)};
+                        submittedToNpu = true;
+                    }
                 }
-            } else {
-                f.deadline = f.stage1DoneAt;
+                if (submittedToNpu) {
+                    if (!npuRunner_.submit(f.job.npuFrameId, f.job.npuInIdx, f.job.npuOutIdx,
+                                           inV, outV, f.job.npuW, f.job.npuH, f.job.npuCh)) {
+                        std::lock_guard<std::mutex> lk(npuMutex_);
+                        releaseNpuResultLocked(NpuResult{f.job.npuFrameId, f.job.npuInIdx, f.job.npuOutIdx, 0.0, {}});
+                        f.deadline = f.stage1DoneAt;
+                    }
+                } else {
+                    f.deadline = f.stage1DoneAt;
+                }
+                f.state = FrameState::NpuRunning;
+                break;
             }
-            f.state = FrameState::NpuRunning;
         }
 
         // Step D: submit Stage 2 ONLY for the front of `inFlight` so frames stay
@@ -717,7 +817,7 @@ void VulkanEngine::submitLoop() {
         while (!inFlight.empty()) {
             InFlightFrame& front = inFlight.front();
             if (front.state == FrameState::Stage1Submitted) {
-                break; // wait for front's Stage 1 fence before advancing Stage 2
+                break;
             }
             if (front.state == FrameState::NormalPending) {
                 bool ok = submitCb(front.job.cb, front.job.fence, "normal");
@@ -726,7 +826,6 @@ void VulkanEngine::submitLoop() {
                 continue;
             }
 
-            // FrameState::NpuRunning: non-blocking check for matching frameId.
             NpuResult res;
             std::vector<NpuResult> stale;
             bool gotMatch = npuRunner_.tryTakeResult(front.job.npuFrameId, &res, &stale);
@@ -736,10 +835,13 @@ void VulkanEngine::submitLoop() {
             }
             const bool timedOut = !gotMatch && (Clock::now() >= front.deadline);
             if (!gotMatch && !timedOut) {
-                break; // keep waiting non-blockingly while N+1 Stage 1/NPU overlap
+                break;
             }
 
             if (gotMatch) {
+                if (res.completedAt.time_since_epoch().count() != 0) {
+                    recordLag(stage2Lags_, std::chrono::duration<double, std::milli>(Clock::now() - res.completedAt).count());
+                }
                 {
                     std::lock_guard<std::mutex> lk(npuMutex_);
                     if (res.inIdx >= 0 && res.inIdx < kNpuBufCount) {
@@ -756,8 +858,7 @@ void VulkanEngine::submitLoop() {
                 bool ok = submitCb(front.job.cbStage2Npu, front.job.fence, "Stage 2 NPU");
                 if (ok && front.job.present) presentViewfinder(slots_[front.job.slot]);
             } else {
-                // Deadline missed: submit fallback Stage 2 for this frame. Buffers stay
-                // NpuOwned until NpuRunner finishes and drainNpuResultsLocked() frees them.
+                recordLag(stage2Lags_, std::chrono::duration<double, std::milli>(Clock::now() - front.deadline).count());
                 npuRunner_.recordLateFrame();
                 bool ok = submitCb(front.job.cbStage2Fallback, front.job.fence, "Stage 2 fallback");
                 if (ok && front.job.present) presentViewfinder(slots_[front.job.slot]);
@@ -1895,6 +1996,7 @@ bool VulkanEngine::processFrame(const FrameInput& in, int* encoderSlot) {
             job.npuW = g.rawW / 2;
             job.npuH = g.rawH / 2;
             job.npuCh = npuCh;
+            job.queuedAt = Clock::now();
             std::lock_guard<std::mutex> lk(submitMutex_);
             submitJobs_.push_back(job);
         }
@@ -1915,8 +2017,12 @@ bool VulkanEngine::processFrame(const FrameInput& in, int* encoderSlot) {
     accCopyMs_ += std::chrono::duration<double, std::milli>(tCopy - tWait).count();
     accSubmitMs_ += msSince(tCopy);
     if (++frameCount_ % 120 == 0) {
-        VK_LOGI("Frame %llu: avg wait %.2fms, upload %.2fms, record+queue %.2fms (max wait %.1fms), dropped %llu, vf skipped %llu, vf hitches %llu (max gap %.1fms), vf=%s",
+        double s1Med = 0, s1Max = 0, s2Med = 0, s2Max = 0;
+        getLagStats(&s1Med, &s1Max, &s2Med, &s2Max);
+        resetLagStats();
+        VK_LOGI("Frame %llu: avg wait %.2fms, upload %.2fms, record+queue %.2fms (max wait %.1fms), stage1 lag %.2f/%.2fms, stage2 lag %.2f/%.2fms, dropped %llu, vf skipped %llu, vf hitches %llu (max gap %.1fms), vf=%s",
                 static_cast<unsigned long long>(frameCount_), accWaitMs_ / 120, accCopyMs_ / 120, accSubmitMs_ / 120, maxWaitMs_,
+                s1Med, s1Max, s2Med, s2Max,
                 static_cast<unsigned long long>(droppedFrames_), static_cast<unsigned long long>(vfSkipped_.load()),
                 static_cast<unsigned long long>(vfHitches_.exchange(0)), vfMaxGapMs_.exchange(0.0),
                 swapchain_ ? "swapchain" : (cpuFallback_ ? "cpu-fallback" : "none"));

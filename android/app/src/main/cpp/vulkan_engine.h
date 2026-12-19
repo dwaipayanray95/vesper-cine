@@ -145,6 +145,11 @@ public:
     void setNpuDeadlineMsOverride(double ms) { npuDeadlineMsOverride_ = ms; }
     double maxSubmitWaitMs() const { return maxSubmitWaitMs_.load(); }
     void resetMaxSubmitWaitMs() { maxSubmitWaitMs_ = 0.0; }
+    // Event-driven submit lag metrics (Phase 1B):
+    //   stage1 lag = job queued -> Stage 1 vkQueueSubmit()
+    //   stage2 lag = NPU result ready (or deadline) -> Stage 2 vkQueueSubmit()
+    void resetLagStats();
+    void getLagStats(double* s1MedMs, double* s1MaxMs, double* s2MedMs, double* s2MaxMs) const;
     bool npuShadersAvailable() const;
     bool npuBuffersReady() const { return npuBuffersReady_.load(); }
     void setNpuChannels(int channels) { npuChannels_ = (channels == 5) ? 5 : 4; }
@@ -237,9 +242,11 @@ private:
         int npuInIdx = -1;
         int npuOutIdx = -1;
         int npuW = 0, npuH = 0, npuCh = 4;
+        std::chrono::steady_clock::time_point queuedAt{};
     };
     void presentViewfinder(Slot& s);
     void submitLoop();
+    void fenceWaiterLoop();
     void startSubmitThread();
     void stopSubmitThread();
     void flushSubmits(); // waits until every queued job has been submitted
@@ -306,6 +313,22 @@ private:
     std::atomic<double> stage2GpuMs_{6.0};
     std::atomic<double> maxSubmitWaitMs_{0.0};
     std::atomic<bool> submitInFlight_{false};
+    // Stage-1 fence waiter thread (zero polling): blocks in vkWaitForFences for
+    // one Stage 1 fence at a time in FIFO order and notifies submitCv_.
+    struct Stage1WaitItem {
+        VkFence fence = VK_NULL_HANDLE;
+        uint64_t frameId = 0;
+    };
+    std::thread fenceWaiterThread_;
+    std::mutex fenceMutex_;
+    std::condition_variable fenceCv_;
+    std::deque<Stage1WaitItem> stage1WaitQueue_;
+    std::deque<uint64_t> stage1DoneQueue_;
+    bool fenceStop_ = false;
+    // Submit lag histograms (ms).
+    mutable std::mutex lagMutex_;
+    std::vector<double> stage1Lags_;
+    std::vector<double> stage2Lags_;
     uint64_t npuFrameId_ = 0;
     bool haveAhbExt_ = false;
     void requestNpuBuffersAsync(uint32_t quadW, uint32_t quadH, int channels);

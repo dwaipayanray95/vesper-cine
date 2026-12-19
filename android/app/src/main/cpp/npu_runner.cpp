@@ -208,6 +208,14 @@ void NpuRunner::setOnCompleteCallback(std::function<void()> cb) {
     onComplete_ = std::move(cb);
 }
 
+bool NpuRunner::hasResult(uint64_t frameId) const {
+    std::lock_guard<std::mutex> lk(mutex_);
+    for (const auto& r : readyQueue_) {
+        if (r.frameId == frameId) return true;
+    }
+    return false;
+}
+
 bool NpuRunner::tryTakeResult(uint64_t frameId,
                               NpuResult* out,
                               std::vector<NpuResult>* staleOut) {
@@ -315,7 +323,7 @@ void NpuRunner::workerLoop() {
             std::function<void()> cb;
             {
                 std::lock_guard<std::mutex> lk(mutex_);
-                NpuResult res{job.frameId, job.inIdx, job.outIdx, elapsed};
+                NpuResult res{job.frameId, job.inIdx, job.outIdx, elapsed, Clock::now()};
                 const int delay = delayFrames_.load();
                 if (delay <= 0) {
                     readyQueue_.push_back(res);
