@@ -3,6 +3,7 @@
 #include "app_log.h"
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -82,10 +83,15 @@ public:
     void setChipName(const std::string& chip);
     std::string chipName() const;
 
-    // Test hook: artificially hold completed results for N subsequent submits
-    // to verify strict frameId matching and zero-ghosting fallback.
+    // Test hooks: artificially delay NPU worker execution so the submit thread's
+    // real deadline logic, fallback path, and mixed-frame isolation can be verified.
     void setArtificialDelayFrames(int frames) { delayFrames_ = frames > 0 ? frames : 0; }
     int artificialDelayFrames() const { return delayFrames_.load(); }
+    void setArtificialDelayMs(int ms) { delayMs_ = ms > 0 ? ms : 0; delayEvery_ = 1; }
+    void setArtificialDelayPattern(int everyN, int ms) {
+        delayEvery_ = everyN > 0 ? everyN : 1;
+        delayMs_ = ms > 0 ? ms : 0;
+    }
 
     // Whether LiteRT headers & runtime were compiled into this binary.
     static constexpr bool litertCompiled() {
@@ -113,9 +119,17 @@ public:
                 int height,
                 int channels);
 
-    // Non-blocking poll for a completed inference result.
-    // Returns true if a completed result was popped into `out`.
+    // Non-blocking poll for any completed inference result.
     bool pollResult(NpuResult* out);
+
+    // Blocks the calling thread (submit thread only, NEVER the camera thread)
+    // until a result for `frameId` is ready or `deadline` passes.
+    // Returns true if `frameId` completed in time. Any unrelated/stale results
+    // that arrive earlier are pushed to `staleOut` so the caller can return their buffers.
+    bool waitForResult(uint64_t frameId,
+                       std::chrono::steady_clock::time_point deadline,
+                       NpuResult* out,
+                       std::vector<NpuResult>* staleOut = nullptr);
 
     // Asynchronous probe (runs on a separate thread; never blocks UI or camera).
     void startProbe(const std::string& modelPath,
@@ -130,10 +144,13 @@ public:
     // Stats for status JSON.
     double lastLatencyMs() const { return lastLatencyMs_.load(); }
     uint64_t completedFrames() const { return completedFrames_.load(); }
+    uint64_t usedFrames() const { return usedFrames_.load(); }
     uint64_t lateFrames() const { return lateFrames_.load(); }
+    void recordUsedFrame() { ++usedFrames_; }
     void recordLateFrame() { ++lateFrames_; }
     void resetStats() {
         completedFrames_ = 0;
+        usedFrames_ = 0;
         lateFrames_ = 0;
         lastLatencyMs_ = 0.0;
     }
@@ -171,12 +188,16 @@ private:
     std::atomic<bool> usingStandIn_{true};
     std::atomic<double> lastLatencyMs_{0.0};
     std::atomic<uint64_t> completedFrames_{0};
+    std::atomic<uint64_t> usedFrames_{0};
     std::atomic<uint64_t> lateFrames_{0};
     std::atomic<int> delayFrames_{0};
+    std::atomic<int> delayMs_{0};
+    std::atomic<int> delayEvery_{1};
 
     std::thread worker_;
     std::mutex mutex_;
     std::condition_variable cv_;
+    std::condition_variable readyCv_;
     bool stop_ = false;
     std::deque<Job> pendingQueue_;
     std::deque<NpuResult> delayedQueue_;

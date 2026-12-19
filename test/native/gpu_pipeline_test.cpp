@@ -742,19 +742,8 @@ int main() {
             repeatDiff = std::max(repeatDiff, maxDiff(cur, other));
         }
 #if VESPER_NPU_FRAME_PATH
-        // Phase 1B: NPU NR experiment (double-buffered, fence-gated, strict frameId matching).
-        // Measure camera-thread call time on the frame that enables kExpNpuNr (no drainAll/waitIdle).
+        // Phase 1B: Two-stage GPU <-> NPU hand-off tests.
         {
-            const uint64_t lateBefore = gpu.npuLateFrames();
-            gpu.npuRunner().setArtificialDelayFrames(1);
-            gpu.setExperiments(VulkanEngine::kExpNpuNr);
-            const auto tToggle0 = std::chrono::steady_clock::now();
-            P010 npuFr{};
-            bool nok = runFrame(gpu, makeNoisyRaw10(TestScene(), 40), ap, nullptr, npuFr);
-            const double toggleMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tToggle0).count();
-            // Run a short moving pan sequence with artificial 1-frame NPU delay.
-            // Because option (b) only accepts results matching the current frameId,
-            // every delayed frame falls back to the normal GPU path with 0 ghosting.
             struct NpuPan : Scene {
                 int shift;
                 explicit NpuPan(int s) : shift(s) {}
@@ -765,34 +754,118 @@ int main() {
                     return {v, v, v};
                 }
             };
-            std::vector<uint16_t> panNormal, panDelayed;
             FrameParams panP = baseParams(0);
             panP.cleanFlags[1] = 1;
             panP.cleanFlags[3] = 1;
             panP.noise[0] = 0.7f;
             panP.noise[1] = 0.5f;
+            FrameParams panPNoChroma = panP;
+            panPNoChroma.noise[1] = 0.0f;
+
+            // Use alignInterval=1 in pan comparison so back-to-back runs cannot
+            // flip alignTick_ parity (which caused the 25-code mismatch on 8e20bbf).
+            gpu.setAlignInterval(1);
+
+            // 1. Measure normal frame calling-thread time vs toggle frame calling-thread time.
+            P010 tmp{};
             gpu.setExperiments(0);
-            runFrame(gpu, raw, baseParams(0), nullptr, npuFr);
-            for (int f = 0; f < 5; ++f) {
-                ok = runFrame(gpu, makeNoisyRaw10(NpuPan(f * 12), 100 + f), panP, nullptr, npuFr) && ok;
-            }
-            panNormal.assign(npuFr.y, npuFr.y + OUT_W * OUT_H * 3 / 2);
+            const auto tNorm0 = std::chrono::steady_clock::now();
+            bool normOk = runFrame(gpu, makeNoisyRaw10(TestScene(), 40), ap, nullptr, tmp);
+            const double normalMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tNorm0).count();
 
             gpu.setExperiments(VulkanEngine::kExpNpuNr);
-            gpu.npuRunner().setArtificialDelayFrames(1);
-            runFrame(gpu, raw, baseParams(0), nullptr, npuFr);
-            for (int f = 0; f < 5; ++f) {
-                ok = runFrame(gpu, makeNoisyRaw10(NpuPan(f * 12), 100 + f), panP, nullptr, npuFr) && ok;
+            const auto tToggle0 = std::chrono::steady_clock::now();
+            bool toggleOk = runFrame(gpu, makeNoisyRaw10(TestScene(), 40), ap, nullptr, tmp);
+            const double toggleMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tToggle0).count();
+            // Give async buffer allocation a moment to finish before running the NPU tests.
+            for (int w = 0; w < 200 && !gpu.npuBuffersReady(); ++w) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
             }
-            panDelayed.assign(npuFr.y, npuFr.y + OUT_W * OUT_H * 3 / 2);
-            const int panDiff = maxDiff(panNormal, panDelayed);
+            std::printf("  NPU NR toggle: normal %.2f ms, toggle %.2f ms (delta %+.2f ms), buffers=%s\n",
+                        normalMs, toggleMs, toggleMs - normalMs, gpu.npuBuffersReady() ? "ready" : "pending");
+            check(normOk && toggleOk && gpu.npuShadersAvailable(), "NPU NR shaders compiled and toggle frame runs",
+                  gpu.npuShadersAvailable(), 1);
+            check(toggleMs <= normalMs + 5.0, "NPU NR toggle frame calling-thread time <= normal + 5 ms",
+                  toggleMs, normalMs + 5.0);
+
+            // 2. Identity model, no delay: NPU path MUST be used, output matches normal chroma-NR-off <= 1 code.
+            std::vector<uint16_t> refNoChroma, npuNoDelay;
+            gpu.setExperiments(0);
+            gpu.npuRunner().setArtificialDelayMs(0);
+            gpu.setNpuDeadlineMsOverride(500.0);
+            runFrame(gpu, raw, baseParams(0), nullptr, tmp);
+            for (int f = 0; f < 4; ++f) {
+                ok = runFrame(gpu, makeNoisyRaw10(NpuPan(f * 12), 100 + f), panPNoChroma, nullptr, tmp) && ok;
+            }
+            refNoChroma.assign(tmp.y, tmp.y + OUT_W * OUT_H * 3 / 2);
+
+            const uint64_t usedBefore0 = gpu.npuUsedFrames();
+            gpu.setExperiments(VulkanEngine::kExpNpuNr);
+            runFrame(gpu, raw, baseParams(0), nullptr, tmp);
+            for (int f = 0; f < 4; ++f) {
+                ok = runFrame(gpu, makeNoisyRaw10(NpuPan(f * 12), 100 + f), panP, nullptr, tmp) && ok;
+            }
+            npuNoDelay.assign(tmp.y, tmp.y + OUT_W * OUT_H * 3 / 2);
+            const uint64_t usedDelta0 = gpu.npuUsedFrames() - usedBefore0;
+            const int identityDiff = maxDiff(refNoChroma, npuNoDelay);
+            std::printf("  NPU NR identity (no delay): used=%llu frames, max diff vs chroma-NR-off = %d codes\n",
+                        static_cast<unsigned long long>(usedDelta0), identityDiff);
+            check(usedDelta0 > 0, "NPU NR identity path actually ran (usedFrames > 0)",
+                  static_cast<double>(usedDelta0 > 0 ? 1 : 0), 1.0);
+            check(identityDiff <= 1, "NPU NR identity output matches chroma-NR-off within fp16 rounding (<= 1 code)",
+                  identityDiff, 1.0);
+
+            // 3. Identity model, delay beyond deadline: every frame falls back, 0 codes diff vs normal.
+            std::vector<uint16_t> panNormal, panDelayed;
+            gpu.setExperiments(0);
+            runFrame(gpu, raw, baseParams(0), nullptr, tmp);
+            for (int f = 0; f < 5; ++f) {
+                ok = runFrame(gpu, makeNoisyRaw10(NpuPan(f * 12), 200 + f), panP, nullptr, tmp) && ok;
+            }
+            panNormal.assign(tmp.y, tmp.y + OUT_W * OUT_H * 3 / 2);
+
+            const uint64_t lateBefore = gpu.npuLateFrames();
+            const uint64_t usedBeforeDelay = gpu.npuUsedFrames();
+            gpu.setExperiments(VulkanEngine::kExpNpuNr);
+            gpu.npuRunner().setArtificialDelayMs(80);
+            gpu.setNpuDeadlineMsOverride(10.0);
+            runFrame(gpu, raw, baseParams(0), nullptr, tmp);
+            for (int f = 0; f < 5; ++f) {
+                ok = runFrame(gpu, makeNoisyRaw10(NpuPan(f * 12), 200 + f), panP, nullptr, tmp) && ok;
+            }
+            panDelayed.assign(tmp.y, tmp.y + OUT_W * OUT_H * 3 / 2);
             const uint64_t lateDelta = gpu.npuLateFrames() - lateBefore;
+            const uint64_t usedDeltaDelay = gpu.npuUsedFrames() - usedBeforeDelay;
+            const int panDiff = maxDiff(panNormal, panDelayed);
+            std::printf("  NPU NR delayed (80ms > 10ms deadline): used=%llu, late=%llu, pan max diff = %d codes\n",
+                        static_cast<unsigned long long>(usedDeltaDelay),
+                        static_cast<unsigned long long>(lateDelta), panDiff);
+            check(lateDelta > 0 && usedDeltaDelay == 0, "NPU NR delayed beyond deadline always takes fallback",
+                  static_cast<double>(usedDeltaDelay), 0.0);
+            check(panDiff == 0, "NPU NR moving pan with delay beyond deadline falls back cleanly (0 codes)", panDiff, 0);
+
+            // 4. Mixed (delay every other frame): both used & late > 0, no cross-frame leakage.
+            const uint64_t usedBeforeMix = gpu.npuUsedFrames();
+            const uint64_t lateBeforeMix = gpu.npuLateFrames();
+            gpu.npuRunner().setArtificialDelayPattern(2, 80);
+            gpu.setNpuDeadlineMsOverride(15.0);
+            runFrame(gpu, raw, baseParams(0), nullptr, tmp);
+            for (int f = 0; f < 6; ++f) {
+                ok = runFrame(gpu, makeNoisyRaw10(NpuPan(f * 12), 300 + f), panP, nullptr, tmp) && ok;
+            }
+            const uint64_t usedMix = gpu.npuUsedFrames() - usedBeforeMix;
+            const uint64_t lateMix = gpu.npuLateFrames() - lateBeforeMix;
+            std::printf("  NPU NR mixed (every 2nd frame delayed): used=%llu, late=%llu\n",
+                        static_cast<unsigned long long>(usedMix),
+                        static_cast<unsigned long long>(lateMix));
+            check(usedMix > 0 && lateMix > 0, "NPU NR mixed pattern exercises both NPU and fallback paths",
+                  (usedMix > 0 && lateMix > 0) ? 1.0 : 0.0, 1.0);
+
+            // Reset test hooks.
+            gpu.npuRunner().setArtificialDelayMs(0);
             gpu.npuRunner().setArtificialDelayFrames(0);
-            std::printf("  NPU NR (kExpNpuNr, shaders=%s): toggle frame %.2f ms, delayed pan max diff = %d codes, late frames = %llu\n",
-                        gpu.npuShadersAvailable() ? "yes" : "no", toggleMs, panDiff,
-                        static_cast<unsigned long long>(lateDelta));
-            check(nok && gpu.npuShadersAvailable(), "NPU NR shaders compiled and experiment frame runs", gpu.npuShadersAvailable(), 1);
-            check(panDiff == 0, "NPU NR moving pan with 1-frame delay falls back cleanly (0 codes, no ghosting)", panDiff, 0);
+            gpu.setNpuDeadlineMsOverride(-1.0);
+            gpu.setAlignInterval(0);
         }
 #else
         std::printf("  NPU NR frame path compiled out (VESPER_NPU_FRAME_PATH=0, Phase 1A branch)\n");

@@ -92,6 +92,7 @@ void NpuRunner::shutdown() {
         stop_ = true;
     }
     cv_.notify_all();
+    readyCv_.notify_all();
     if (worker_.joinable()) worker_.join();
     modelLoaded_ = false;
 }
@@ -210,6 +211,39 @@ bool NpuRunner::pollResult(NpuResult* out) {
     return true;
 }
 
+bool NpuRunner::waitForResult(uint64_t frameId,
+                              std::chrono::steady_clock::time_point deadline,
+                              NpuResult* out,
+                              std::vector<NpuResult>* staleOut) {
+    std::unique_lock<std::mutex> lk(mutex_);
+    for (;;) {
+        // Drain any older results whose frameId != requested frameId into staleOut.
+        for (auto it = readyQueue_.begin(); it != readyQueue_.end(); ) {
+            if (it->frameId == frameId) {
+                if (out) *out = *it;
+                readyQueue_.erase(it);
+                return true;
+            }
+            if (staleOut) staleOut->push_back(*it);
+            it = readyQueue_.erase(it);
+        }
+        if (stop_) return false;
+        if (readyCv_.wait_until(lk, deadline) == std::cv_status::timeout) {
+            // Final check after timeout in case completion raced the deadline.
+            for (auto it = readyQueue_.begin(); it != readyQueue_.end(); ) {
+                if (it->frameId == frameId) {
+                    if (out) *out = *it;
+                    readyQueue_.erase(it);
+                    return true;
+                }
+                if (staleOut) staleOut->push_back(*it);
+                it = readyQueue_.erase(it);
+            }
+            return false;
+        }
+    }
+}
+
 bool NpuRunner::runInference(const Job& job, double& elapsedMs) {
     const auto t0 = Clock::now();
     if (!job.input.hostPtr || !job.output.hostPtr) {
@@ -229,6 +263,11 @@ bool NpuRunner::runInference(const Job& job, double& elapsedMs) {
     // Identity stand-in: copy input -> output unchanged so pack -> unpack
     // reproduces the quad image within fp16 rounding.
     std::memcpy(job.output.hostPtr, job.input.hostPtr, copyBytes);
+    const int dMs = delayMs_.load();
+    const int dEvery = std::max(1, delayEvery_.load());
+    if (dMs > 0 && job.frameId > 0 && (job.frameId % static_cast<uint64_t>(dEvery)) == 0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(dMs));
+    }
     elapsedMs = msSince(t0);
     return true;
 }
@@ -261,6 +300,7 @@ void NpuRunner::workerLoop() {
                     delayedQueue_.pop_front();
                 }
             }
+            readyCv_.notify_all();
         }
     }
 }

@@ -18,10 +18,9 @@
 #include <thread>
 #include <vector>
 
-// Phase 1B frame data path is kept on branch npu/phase-1b.
-// On npu/phase-1 (Phase 1A only), compile it out so P010 stays byte-identical to main.
+// Phase 1B branch enables the two-stage GPU <-> NPU frame hand-off.
 #ifndef VESPER_NPU_FRAME_PATH
-#define VESPER_NPU_FRAME_PATH 0
+#define VESPER_NPU_FRAME_PATH 1
 #endif
 
 #define VK_TAG "Vesper_Vulkan"
@@ -141,6 +140,8 @@ public:
     NpuRunner& npuRunner() { return npuRunner_; }
     bool npuZeroCopy() const { return npuZeroCopy_.load(); }
     uint64_t npuLateFrames() const { return npuRunner_.lateFrames(); }
+    uint64_t npuUsedFrames() const { return npuRunner_.usedFrames(); }
+    void setNpuDeadlineMsOverride(double ms) { npuDeadlineMsOverride_ = ms; }
     bool npuShadersAvailable() const;
     bool npuBuffersReady() const { return npuBuffersReady_.load(); }
     void setNpuChannels(int channels) { npuChannels_ = (channels == 5) ? 5 : 4; }
@@ -175,9 +176,12 @@ private:
         VkImageView view = VK_NULL_HANDLE;
     };
     struct Slot {
-        Buffer raw, shading, params, p010, vfReadback;
+        Buffer raw, shading, params, paramsNpu, p010, vfReadback;
         VkCommandBuffer cmd = VK_NULL_HANDLE;
+        VkCommandBuffer cmdStage2Npu = VK_NULL_HANDLE;
+        VkCommandBuffer cmdStage2Fallback = VK_NULL_HANDLE;
         VkFence fence = VK_NULL_HANDLE;
+        VkFence stage1Fence = VK_NULL_HANDLE;
         VkSemaphore acquireSem = VK_NULL_HANDLE;
         VkCommandBuffer presentCmd = VK_NULL_HANDLE; // viewfinder copy, recorded on the submit thread
         VkFence presentFence = VK_NULL_HANDLE;
@@ -217,6 +221,19 @@ private:
         VkFence fence = VK_NULL_HANDLE;
         int slot = -1;
         bool present = false; // copy the viewfinder image to the swapchain and present it
+        // Two-stage NPU hand-off (Phase 1B):
+        //   cb               = Stage 1 (unpack, HQ, align, npu_pack)
+        //   stage1Fence      = signalled when Stage 1 finishes on GPU
+        //   cbStage2Npu      = Stage 2 NPU (npu_unpack, clean w/ chroma NR off, render)
+        //   cbStage2Fallback = Stage 2 fallback (normal clean w/ chroma NR, render)
+        bool twoStage = false;
+        VkCommandBuffer cbStage2Npu = VK_NULL_HANDLE;
+        VkCommandBuffer cbStage2Fallback = VK_NULL_HANDLE;
+        VkFence stage1Fence = VK_NULL_HANDLE;
+        uint64_t npuFrameId = 0;
+        int npuInIdx = -1;
+        int npuOutIdx = -1;
+        int npuW = 0, npuH = 0, npuCh = 4;
     };
     void presentViewfinder(Slot& s);
     void submitLoop();
@@ -282,6 +299,8 @@ private:
     std::atomic<bool> npuCleanNeedLayoutInit_{false};
     std::atomic<bool> npuZeroCopy_{false};
     std::atomic<int> npuChannels_{4};
+    std::atomic<double> npuDeadlineMsOverride_{-1.0};
+    std::atomic<double> stage2GpuMs_{6.0};
     uint64_t npuFrameId_ = 0;
     bool haveAhbExt_ = false;
     void requestNpuBuffersAsync(uint32_t quadW, uint32_t quadH, int channels);
@@ -290,6 +309,7 @@ private:
     void destroyNpuSharedBuffer(NpuSharedBuffer& b);
     void writeAllNpuDescriptors();
     void drainNpuResultsLocked();
+    void releaseNpuResultLocked(const NpuResult& r);
     void reapCompletedNpuSlots();
     std::atomic<int> experiments_{0}, repeatPass_{-1}, alignInterval_{0};
     // Benchmark experiments / probes (VK_NULL_HANDLE where the variant doesn't apply: HQ ones need fp16 + R16F).

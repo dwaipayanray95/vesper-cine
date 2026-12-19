@@ -209,11 +209,14 @@ bool VulkanEngine::createInstanceAndDevice() {
         cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
         cai.commandBufferCount = 1;
         if (vkAllocateCommandBuffers(device_, &cai, &s.cmd) != VK_SUCCESS) return false;
+        if (vkAllocateCommandBuffers(device_, &cai, &s.cmdStage2Npu) != VK_SUCCESS) return false;
+        if (vkAllocateCommandBuffers(device_, &cai, &s.cmdStage2Fallback) != VK_SUCCESS) return false;
         cai.commandPool = presentPool_;
         if (vkAllocateCommandBuffers(device_, &cai, &s.presentCmd) != VK_SUCCESS) return false;
         VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
         fci.flags = VK_FENCE_CREATE_SIGNALED_BIT;
         if (vkCreateFence(device_, &fci, nullptr, &s.fence) != VK_SUCCESS) return false;
+        if (vkCreateFence(device_, &fci, nullptr, &s.stage1Fence) != VK_SUCCESS) return false;
         if (vkCreateFence(device_, &fci, nullptr, &s.presentFence) != VK_SUCCESS) return false;
         VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
         if (vkCreateSemaphore(device_, &sci, nullptr, &s.acquireSem) != VK_SUCCESS) return false;
@@ -380,6 +383,7 @@ void VulkanEngine::release() {
     destroyResources();
     for (auto& s : slots_) {
         if (s.fence) vkDestroyFence(device_, s.fence, nullptr);
+        if (s.stage1Fence) vkDestroyFence(device_, s.stage1Fence, nullptr);
         if (s.presentFence) vkDestroyFence(device_, s.presentFence, nullptr);
         if (s.acquireSem) vkDestroySemaphore(device_, s.acquireSem, nullptr);
         s = Slot{};
@@ -568,6 +572,19 @@ void VulkanEngine::presentViewfinder(Slot& s) {
     lastPresent_ = now;
 }
 
+void VulkanEngine::releaseNpuResultLocked(const NpuResult& r) {
+    if (r.inIdx >= 0 && r.inIdx < kNpuBufCount &&
+        npuInBufs_[r.inIdx].state == NpuInState::NpuOwned) {
+        npuInBufs_[r.inIdx].state = NpuInState::Free;
+        npuInBufs_[r.inIdx].frameId = 0;
+    }
+    if (r.outIdx >= 0 && r.outIdx < kNpuBufCount &&
+        npuOutBufs_[r.outIdx].state == NpuOutState::NpuOwned) {
+        npuOutBufs_[r.outIdx].state = NpuOutState::Free;
+        npuOutBufs_[r.outIdx].frameId = 0;
+    }
+}
+
 void VulkanEngine::submitLoop() {
     for (;;) {
         SubmitJob job;
@@ -579,22 +596,121 @@ void VulkanEngine::submitLoop() {
             submitJobs_.pop_front();
             submitBusy_ = true;
         }
-        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-        si.commandBufferCount = 1;
-        si.pCommandBuffers = &job.cb;
-        bool ok;
-        {
-            std::lock_guard<std::mutex> q(queueMutex_);
-            ok = vkQueueSubmit(queue_, 1, &si, job.fence) == VK_SUCCESS;
-            if (!ok) {
-                VK_LOGE("vkQueueSubmit failed");
-                VkSubmitInfo empty{VK_STRUCTURE_TYPE_SUBMIT_INFO}; // still signal the fence so the slot isn't wedged
-                vkQueueSubmit(queue_, 0, &empty, job.fence);
+        bool ok = false;
+        if (!job.twoStage) {
+            VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+            si.commandBufferCount = 1;
+            si.pCommandBuffers = &job.cb;
+            {
+                std::lock_guard<std::mutex> q(queueMutex_);
+                ok = vkQueueSubmit(queue_, 1, &si, job.fence) == VK_SUCCESS;
+                if (!ok) {
+                    VK_LOGE("vkQueueSubmit failed");
+                    VkSubmitInfo empty{VK_STRUCTURE_TYPE_SUBMIT_INFO}; // still signal the fence so the slot isn't wedged
+                    vkQueueSubmit(queue_, 0, &empty, job.fence);
+                }
+            }
+        } else {
+            // Two-stage GPU <-> NPU hand-off (Phase 1B):
+            // 1. Submit Stage 1 (unpack, HQ, align, npu_pack) and wait for its fence HERE
+            //    (on the submit thread — NEVER on the camera thread).
+            // 2. Hand the packed input buffer + reserved output buffer to NpuRunner.
+            // 3. Wait until NpuRunner produces frame `job.npuFrameId` OR the deadline passes.
+            // 4. Submit Stage 2 NPU (if ready in time) OR Stage 2 fallback (normal clean).
+            const double overrideMs = npuDeadlineMsOverride_.load();
+            const double budgetMs = overrideMs >= 0.0
+                ? overrideMs
+                : std::max(0.0, frameBudgetMs_.load() - stage2GpuMs_.load() - 2.0);
+            const auto deadline = Clock::now() + std::chrono::microseconds(
+                static_cast<int64_t>(std::max(0.0, budgetMs) * 1000.0));
+
+            bool s1Ok = false;
+            {
+                VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+                si.commandBufferCount = 1;
+                si.pCommandBuffers = &job.cb;
+                std::lock_guard<std::mutex> q(queueMutex_);
+                s1Ok = vkQueueSubmit(queue_, 1, &si, job.stage1Fence) == VK_SUCCESS;
+                if (!s1Ok) {
+                    VK_LOGE("vkQueueSubmit (Stage 1) failed");
+                    VkSubmitInfo empty{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+                    vkQueueSubmit(queue_, 0, &empty, job.stage1Fence);
+                }
+            }
+            if (s1Ok) {
+                vkWaitForFences(device_, 1, &job.stage1Fence, VK_TRUE, UINT64_MAX);
+            }
+
+            bool npuReadyForFrame = false;
+            NpuBufferView inV{}, outV{};
+            bool submittedToNpu = false;
+            if (s1Ok) {
+                std::lock_guard<std::mutex> lk(npuMutex_);
+                drainNpuResultsLocked();
+                if (job.npuInIdx >= 0 && job.npuInIdx < kNpuBufCount &&
+                    job.npuOutIdx >= 0 && job.npuOutIdx < kNpuBufCount) {
+                    npuInBufs_[job.npuInIdx].state = NpuInState::NpuOwned;
+                    npuOutBufs_[job.npuOutIdx].state = NpuOutState::NpuOwned;
+                    npuOutBufs_[job.npuOutIdx].frameId = job.npuFrameId;
+                    inV = {npuInBufs_[job.npuInIdx].ahb, npuInBufs_[job.npuInIdx].vk.mapped,
+                           static_cast<size_t>(npuInBufs_[job.npuInIdx].vk.size)};
+                    outV = {npuOutBufs_[job.npuOutIdx].ahb, npuOutBufs_[job.npuOutIdx].vk.mapped,
+                            static_cast<size_t>(npuOutBufs_[job.npuOutIdx].vk.size)};
+                    submittedToNpu = true;
+                }
+            }
+            if (submittedToNpu) {
+                if (!npuRunner_.submit(job.npuFrameId, job.npuInIdx, job.npuOutIdx,
+                                       inV, outV, job.npuW, job.npuH, job.npuCh)) {
+                    std::lock_guard<std::mutex> lk(npuMutex_);
+                    releaseNpuResultLocked(NpuResult{job.npuFrameId, job.npuInIdx, job.npuOutIdx, 0.0});
+                    submittedToNpu = false;
+                }
+            }
+            if (submittedToNpu) {
+                NpuResult res;
+                std::vector<NpuResult> stale;
+                npuReadyForFrame = npuRunner_.waitForResult(job.npuFrameId, deadline, &res, &stale);
+                std::lock_guard<std::mutex> lk(npuMutex_);
+                for (const auto& sr : stale) releaseNpuResultLocked(sr);
+                if (npuReadyForFrame && res.frameId == job.npuFrameId) {
+                    // Input buffer is done as soon as NPU returns; output stays locked
+                    // in GpuUnpacking until Stage 2's fence signals.
+                    if (res.inIdx >= 0 && res.inIdx < kNpuBufCount) {
+                        npuInBufs_[res.inIdx].state = NpuInState::Free;
+                        npuInBufs_[res.inIdx].frameId = 0;
+                    }
+                    if (res.outIdx >= 0 && res.outIdx < kNpuBufCount) {
+                        npuOutBufs_[res.outIdx].state = NpuOutState::GpuUnpacking;
+                    }
+                } else {
+                    npuReadyForFrame = false;
+                }
+            }
+
+            VkCommandBuffer s2cb = npuReadyForFrame ? job.cbStage2Npu : job.cbStage2Fallback;
+            if (npuReadyForFrame) {
+                npuRunner_.recordUsedFrame();
+                slots_[job.slot].npuUnpackOutIdx = job.npuOutIdx;
+                slots_[job.slot].npuPendingFence = true;
+            } else {
+                npuRunner_.recordLateFrame();
+            }
+            {
+                VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+                si.commandBufferCount = 1;
+                si.pCommandBuffers = &s2cb;
+                std::lock_guard<std::mutex> q(queueMutex_);
+                ok = vkQueueSubmit(queue_, 1, &si, job.fence) == VK_SUCCESS;
+                if (!ok) {
+                    VK_LOGE("vkQueueSubmit (Stage 2) failed");
+                    VkSubmitInfo empty{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+                    vkQueueSubmit(queue_, 0, &empty, job.fence);
+                }
             }
         }
         if (ok && job.present) presentViewfinder(slots_[job.slot]);
-        // Non-blocking reap of any GPU slot whose fence has signalled: hands
-        // completed npu_pack buffers to the NPU worker and frees unpacked outputs.
+        // Non-blocking reap of any GPU slot whose fence has signalled.
         reapCompletedNpuSlots();
         {
             std::lock_guard<std::mutex> lk(submitMutex_);
@@ -907,16 +1023,9 @@ void VulkanEngine::destroyNpuBuffers() {
 void VulkanEngine::drainNpuResultsLocked() {
     NpuResult r;
     while (npuRunner_.pollResult(&r)) {
-        if (r.inIdx >= 0 && r.inIdx < kNpuBufCount &&
-            npuInBufs_[r.inIdx].state == NpuInState::NpuOwned) {
-            npuInBufs_[r.inIdx].state = NpuInState::Free;
-            npuInBufs_[r.inIdx].frameId = 0;
-        }
-        if (r.outIdx >= 0 && r.outIdx < kNpuBufCount &&
-            npuOutBufs_[r.outIdx].state == NpuOutState::NpuOwned) {
-            npuOutBufs_[r.outIdx].state = NpuOutState::Ready;
-            npuOutBufs_[r.outIdx].frameId = r.frameId;
-        }
+        // Any result still in the ready queue was never claimed by its frame's
+        // submit-thread waitForResult() call: discard it and return both buffers.
+        releaseNpuResultLocked(r);
     }
 }
 
@@ -934,6 +1043,7 @@ void VulkanEngine::writeAllNpuDescriptors() {
     VkDescriptorImageInfo motion{VK_NULL_HANDLE, motionImage_.view, VK_IMAGE_LAYOUT_GENERAL};
     for (auto& s : slots_) {
         VkDescriptorBufferInfo params{s.params.buffer, 0, VK_WHOLE_SIZE};
+        VkDescriptorBufferInfo paramsNpu{s.paramsNpu.buffer, 0, VK_WHOLE_SIZE};
         for (int b = 0; b < kNpuBufCount; ++b) {
             VkDescriptorBufferInfo npuIn{npuInBufs_[b].vk.buffer, 0, VK_WHOLE_SIZE};
             VkDescriptorBufferInfo npuOut{npuOutBufs_[b].vk.buffer, 0, VK_WHOLE_SIZE};
@@ -953,7 +1063,7 @@ void VulkanEngine::writeAllNpuDescriptors() {
                 w(s.npuUnpackSets[b], 2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
                 w(s.npuUnpackSets[b], 3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
             };
-            unpackW[0].pBufferInfo = &params;
+            unpackW[0].pBufferInfo = &paramsNpu;
             unpackW[1].pImageInfo = &quadStorage;
             unpackW[2].pBufferInfo = &npuOut;
             unpackW[3].pImageInfo = &npuCleanStorage;
@@ -969,7 +1079,7 @@ void VulkanEngine::writeAllNpuDescriptors() {
                 w(s.npuCleanSets[par], 3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
                 w(s.npuCleanSets[par], 4, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
             };
-            cw[0].pBufferInfo = &params;
+            cw[0].pBufferInfo = &paramsNpu;
             cw[1].pImageInfo = &npuCleanStorage;
             cw[2].pImageInfo = &prev;
             cw[3].pImageInfo = &target;
@@ -984,6 +1094,7 @@ void VulkanEngine::destroyResources() {
         destroyBuffer(s.raw);
         destroyBuffer(s.shading);
         destroyBuffer(s.params);
+        destroyBuffer(s.paramsNpu);
         destroyBuffer(s.p010);
         destroyBuffer(s.vfReadback);
         s.vfReadbackPending = false;
@@ -1020,6 +1131,7 @@ bool VulkanEngine::ensureResources(const Geometry& g) {
         if (!createBuffer(rawBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false, s.raw) ||
             !createBuffer(shadingBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false, s.shading) ||
             !createBuffer(sizeof(FrameParams), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, false, s.params) ||
+            !createBuffer(sizeof(FrameParams), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, false, s.paramsNpu) ||
             !createBuffer(p010Bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true, s.p010) ||
             !createBuffer(vfBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true, s.vfReadback)) {
             VK_LOGE("Failed to allocate per-slot buffers");
@@ -1436,7 +1548,6 @@ bool VulkanEngine::processFrame(const FrameInput& in, int* encoderSlot) {
 #endif
     int packInIdx = -1;
     int packOutIdx = -1;
-    int unpackOutIdx = -1;
     uint64_t curNpuFrameId = 0;
     if (wantNpu) {
         const uint32_t qw = static_cast<uint32_t>(g.rawW / 2), qh = static_cast<uint32_t>(g.rawH / 2);
@@ -1444,27 +1555,11 @@ bool VulkanEngine::processFrame(const FrameInput& in, int* encoderSlot) {
             // Allocate off the camera thread: never drainAll() / vkQueueWaitIdle() here.
             requestNpuBuffersAsync(qw, qh, npuCh);
         } else {
-            curNpuFrameId = ++npuFrameId_;
             std::lock_guard<std::mutex> lk(npuMutex_);
             drainNpuResultsLocked();
-            // Option (b): use an NPU output ONLY if its frameId matches this exact frame.
-            // Any stale result from an earlier frame is discarded and counted as late —
-            // never mix frame N's NPU output with frame M's quad/motion/history.
-            for (int i = 0; i < kNpuBufCount; ++i) {
-                if (npuOutBufs_[i].state != NpuOutState::Ready) continue;
-                if (npuOutBufs_[i].frameId == curNpuFrameId && unpackOutIdx < 0) {
-                    npuOutBufs_[i].state = NpuOutState::GpuUnpacking;
-                    unpackOutIdx = i;
-                } else {
-                    npuOutBufs_[i].state = NpuOutState::Free;
-                    npuOutBufs_[i].frameId = 0;
-                    npuRunner_.recordLateFrame();
-                }
-            }
-            if (unpackOutIdx < 0) {
-                npuRunner_.recordLateFrame();
-            }
-            // Pick a free input + free output buffer to pack into. If none is free, skip packing.
+            // Pick a free input + free output buffer to reserve for this frame's
+            // Stage 1 -> NPU -> Stage 2 hand-off. If none is free, run the normal
+            // single-CB fallback path with no stall and no drop.
             for (int i = 0; i < kNpuBufCount; ++i) {
                 if (npuInBufs_[i].state == NpuInState::Free) { packInIdx = i; break; }
             }
@@ -1472,22 +1567,23 @@ bool VulkanEngine::processFrame(const FrameInput& in, int* encoderSlot) {
                 if (npuOutBufs_[i].state == NpuOutState::Free) { packOutIdx = i; break; }
             }
             if (packInIdx >= 0 && packOutIdx >= 0) {
+                curNpuFrameId = ++npuFrameId_;
                 npuInBufs_[packInIdx].state = NpuInState::GpuPacking;
                 npuInBufs_[packInIdx].frameId = curNpuFrameId;
+                npuOutBufs_[packOutIdx].state = NpuOutState::NpuOwned;
+                npuOutBufs_[packOutIdx].frameId = curNpuFrameId;
+                // Write a separate uniform buffer for Stage 2 NPU (chroma NR off)
+                // so s.params stays untouched for Stage 2 fallback and npu_pack.
+                FrameParams paramsNpu = params;
+                paramsNpu.noise[1] = 0.0f;
+                std::memcpy(s.paramsNpu.mapped, &paramsNpu, sizeof(paramsNpu));
             } else {
                 packInIdx = -1;
                 packOutIdx = -1;
             }
-            if (unpackOutIdx >= 0) {
-                // Spatial NR comes from the NPU path; keep TNR and hot-pixel repair
-                // in clean.comp, with GPU chroma NR turned off.
-                params.noise[1] = 0.0f;
-                std::memcpy(s.params.mapped, &params, sizeof(params));
-            }
         }
     }
-    const bool useNpuUnpack = unpackOutIdx >= 0;
-    const bool runNpuPack = packInIdx >= 0;
+    const bool twoStage = packInIdx >= 0 && packOutIdx >= 0;
     // Experiments: pipeline variant.
     VkPipeline greenPipe = (exps & kExpHqExactShading) && greenExactPipe_ ? greenExactPipe_ : greenPipe_;
     constexpr uint32_t renderWgX = 16, renderWgY = 8; // render.comp workgroup
@@ -1593,7 +1689,13 @@ bool VulkanEngine::processFrame(const FrameInput& in, int* encoderSlot) {
                              1, &lowReady, 0, nullptr, 0, nullptr);
     }
 
-    if (runNpuPack) {
+    if (twoStage) {
+        if (npuCleanNeedLayoutInit_.exchange(false)) {
+            VkImageMemoryBarrier initBar = imageBarrier(npuCleanImage_.image, 0, VK_ACCESS_SHADER_WRITE_BIT,
+                                                        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+                                 0, nullptr, 0, nullptr, 1, &initBar);
+        }
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, npuPackPipe_);
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, npuPackPipeLayout_, 0, 1,
                                 &s.npuPackSets[packInIdx], 0, nullptr);
@@ -1601,84 +1703,138 @@ bool VulkanEngine::processFrame(const FrameInput& in, int* encoderSlot) {
         vkCmdDispatch(cb, (static_cast<uint32_t>(g.rawW / 2) + 15) / 16,
                       (static_cast<uint32_t>(g.rawH / 2) + 7) / 8, 1);
     }
-    if (useNpuUnpack) {
-        if (npuCleanNeedLayoutInit_.exchange(false)) {
-            VkImageMemoryBarrier initBar = imageBarrier(npuCleanImage_.image, 0, VK_ACCESS_SHADER_WRITE_BIT,
-                                                        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
-            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
-                                 0, nullptr, 0, nullptr, 1, &initBar);
+
+    auto recordStage2 = [&](VkCommandBuffer s2, bool withNpuUnpack) {
+        if (withNpuUnpack) {
+            vkCmdBindPipeline(s2, VK_PIPELINE_BIND_POINT_COMPUTE, npuUnpackPipe_);
+            vkCmdBindDescriptorSets(s2, VK_PIPELINE_BIND_POINT_COMPUTE, npuUnpackPipeLayout_, 0, 1,
+                                    &s.npuUnpackSets[packOutIdx], 0, nullptr);
+            vkCmdPushConstants(s2, npuUnpackPipeLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(npuCh), &npuCh);
+            vkCmdDispatch(s2, (static_cast<uint32_t>(g.rawW / 2) + 15) / 16,
+                          (static_cast<uint32_t>(g.rawH / 2) + 7) / 8, 1);
+            VkImageMemoryBarrier npuReadyBar = imageBarrier(npuCleanImage_.image, VK_ACCESS_SHADER_WRITE_BIT,
+                                                            VK_ACCESS_SHADER_READ_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
+            vkCmdPipelineBarrier(s2, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+                                 0, nullptr, 0, nullptr, 1, &npuReadyBar);
         }
-        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, npuUnpackPipe_);
-        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, npuUnpackPipeLayout_, 0, 1,
-                                &s.npuUnpackSets[unpackOutIdx], 0, nullptr);
-        vkCmdPushConstants(cb, npuUnpackPipeLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(npuCh), &npuCh);
-        vkCmdDispatch(cb, (static_cast<uint32_t>(g.rawW / 2) + 15) / 16,
-                      (static_cast<uint32_t>(g.rawH / 2) + 7) / 8, 1);
-        VkImageMemoryBarrier npuReadyBar = imageBarrier(npuCleanImage_.image, VK_ACCESS_SHADER_WRITE_BIT,
-                                                        VK_ACCESS_SHADER_READ_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
-        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
-                             0, nullptr, 0, nullptr, 1, &npuReadyBar);
+
+        if (queryPool_) vkCmdWriteTimestamp(s2, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, queryPool_, q0 + 2);
+        runPass(3, [&] {
+            vkCmdBindPipeline(s2, VK_PIPELINE_BIND_POINT_COMPUTE, cleanPipe_);
+            VkDescriptorSet cset = withNpuUnpack ? s.npuCleanSets[pingParity_] : s.cleanSets[pingParity_];
+            vkCmdBindDescriptorSets(s2, VK_PIPELINE_BIND_POINT_COMPUTE, cleanPipeLayout_, 0, 1, &cset, 0, nullptr);
+            vkCmdDispatch(s2, (static_cast<uint32_t>(g.rawW / 2) + cleanWgX - 1) / cleanWgX,
+                          (static_cast<uint32_t>(g.rawH / 2) + cleanWgY - 1) / cleanWgY, 1);
+        });
+
+        VkImageMemoryBarrier cleanReady = imageBarrier(pingPong(pingParity_).image, VK_ACCESS_SHADER_WRITE_BIT,
+                                                       VK_ACCESS_SHADER_READ_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
+        vkCmdPipelineBarrier(s2, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+                             0, nullptr, 0, nullptr, 1, &cleanReady);
+
+        if (queryPool_) vkCmdWriteTimestamp(s2, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, queryPool_, q0 + 3);
+        runPass(4, [&] {
+            vkCmdBindPipeline(s2, VK_PIPELINE_BIND_POINT_COMPUTE, renderPipe_);
+            vkCmdBindDescriptorSets(s2, VK_PIPELINE_BIND_POINT_COMPUTE, renderPipeLayout_, 0, 1, &s.renderSets[pingParity_], 0, nullptr);
+            vkCmdDispatch(s2, (static_cast<uint32_t>(g.outW / 2) + renderWgX - 1) / renderWgX,
+                          (static_cast<uint32_t>(g.outH / 2) + renderWgY - 1) / renderWgY, 1);
+        });
+
+        if (window_ && !vfPaused) {
+            VkImageMemoryBarrier vfReady = imageBarrier(vfImage_.image, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                                                        VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
+            vkCmdPipelineBarrier(s2, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                                 0, nullptr, 0, nullptr, 1, &vfReady);
+            if (swapchain_) {
+                // Copied to the swapchain on the submit thread (presentViewfinder).
+            } else if (cpuFallback_) {
+                VkBufferImageCopy region{};
+                region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                region.imageExtent = {static_cast<uint32_t>(g.outW), static_cast<uint32_t>(g.outH), 1};
+                vkCmdCopyImageToBuffer(s2, vfImage_.image, VK_IMAGE_LAYOUT_GENERAL, s.vfReadback.buffer, 1, &region);
+            }
+        }
+
+        // Device writes -> host reads (a fence alone doesn't make them visible).
+        VkMemoryBarrier toHost{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        toHost.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        toHost.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        vkCmdPipelineBarrier(s2, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                             0, 1, &toHost, 0, nullptr, 0, nullptr);
+        if (queryPool_) vkCmdWriteTimestamp(s2, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queryPool_, q0 + 4);
+    };
+
+    if (window_ && !vfPaused && !swapchain_ && cpuFallback_) {
+        s.vfReadbackPending = true;
     }
-
-    if (queryPool_) vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, queryPool_, q0 + 2);
-    runPass(3, [&] {
-        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, cleanPipe_);
-        VkDescriptorSet cset = useNpuUnpack ? s.npuCleanSets[pingParity_] : s.cleanSets[pingParity_];
-        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, cleanPipeLayout_, 0, 1, &cset, 0, nullptr);
-        vkCmdDispatch(cb, (static_cast<uint32_t>(g.rawW / 2) + cleanWgX - 1) / cleanWgX,
-                      (static_cast<uint32_t>(g.rawH / 2) + cleanWgY - 1) / cleanWgY, 1);
-    });
-
-    VkImageMemoryBarrier cleanReady = imageBarrier(pingPong(pingParity_).image, VK_ACCESS_SHADER_WRITE_BIT,
-                                                   VK_ACCESS_SHADER_READ_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
-    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
-                         0, nullptr, 0, nullptr, 1, &cleanReady);
     // This frame's result is next frame's history: just flip the parity (no copy).
     historyValid_ = temporal;
 
-    if (queryPool_) vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, queryPool_, q0 + 3);
-    runPass(4, [&] {
-        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, renderPipe_);
-        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, renderPipeLayout_, 0, 1, &s.renderSets[pingParity_], 0, nullptr);
-        vkCmdDispatch(cb, (static_cast<uint32_t>(g.outW / 2) + renderWgX - 1) / renderWgX,
-                      (static_cast<uint32_t>(g.outH / 2) + renderWgY - 1) / renderWgY, 1);
-    });
+    if (!twoStage) {
+        recordStage2(cb, false);
+        s.timed = queryPool_ != VK_NULL_HANDLE;
+        vkEndCommandBuffer(cb);
 
-    if (window_ && !vfPaused) {
-        VkImageMemoryBarrier vfReady = imageBarrier(vfImage_.image, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
-                                                    VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
-        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
-                             0, nullptr, 0, nullptr, 1, &vfReady);
-        if (swapchain_) {
-            // Copied to the swapchain on the submit thread (presentViewfinder).
-        } else if (cpuFallback_) {
-            VkBufferImageCopy region{};
-            region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            region.imageExtent = {static_cast<uint32_t>(g.outW), static_cast<uint32_t>(g.outH), 1};
-            vkCmdCopyImageToBuffer(cb, vfImage_.image, VK_IMAGE_LAYOUT_GENERAL, s.vfReadback.buffer, 1, &region);
-            s.vfReadbackPending = true;
+        vkResetFences(device_, 1, &s.fence);
+        {
+            SubmitJob job;
+            job.cb = cb;
+            job.fence = s.fence;
+            job.slot = idx;
+            job.present = swapchain_ && window_ && !swapchainStale_ && !vfPaused;
+            std::lock_guard<std::mutex> lk(submitMutex_);
+            submitJobs_.push_back(job);
         }
-    }
+    } else {
+        // End Stage 1 with a compute -> host+compute barrier so NpuRunner (CPU/AHB)
+        // sees the packed buffer writes once stage1Fence signals.
+        VkMemoryBarrier s1Done{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        s1Done.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        s1Done.dstAccessMask = VK_ACCESS_HOST_READ_BIT | VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             0, 1, &s1Done, 0, nullptr, 0, nullptr);
+        vkEndCommandBuffer(cb);
 
-    // Device writes -> host reads (a fence alone doesn't make them visible).
-    VkMemoryBarrier toHost{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-    toHost.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-    toHost.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
-                         0, 1, &toHost, 0, nullptr, 0, nullptr);
-    if (queryPool_) vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queryPool_, q0 + 4);
-    s.timed = queryPool_ != VK_NULL_HANDLE;
-    vkEndCommandBuffer(cb);
+        auto beginStage2 = [&](VkCommandBuffer s2) {
+            vkResetCommandBuffer(s2, 0);
+            vkBeginCommandBuffer(s2, &bi);
+            VkMemoryBarrier s2Start{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            s2Start.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
+            s2Start.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_UNIFORM_READ_BIT;
+            vkCmdPipelineBarrier(s2, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &s2Start, 0, nullptr, 0, nullptr);
+        };
+        beginStage2(s.cmdStage2Npu);
+        recordStage2(s.cmdStage2Npu, true);
+        vkEndCommandBuffer(s.cmdStage2Npu);
 
-    vkResetFences(device_, 1, &s.fence);
-    {
-        SubmitJob job;
-        job.cb = cb;
-        job.fence = s.fence;
-        job.slot = idx;
-        job.present = swapchain_ && window_ && !swapchainStale_ && !vfPaused;
-        std::lock_guard<std::mutex> lk(submitMutex_);
-        submitJobs_.push_back(job);
+        beginStage2(s.cmdStage2Fallback);
+        recordStage2(s.cmdStage2Fallback, false);
+        vkEndCommandBuffer(s.cmdStage2Fallback);
+
+        s.timed = queryPool_ != VK_NULL_HANDLE;
+        vkResetFences(device_, 1, &s.stage1Fence);
+        vkResetFences(device_, 1, &s.fence);
+        {
+            SubmitJob job;
+            job.cb = cb;
+            job.fence = s.fence;
+            job.slot = idx;
+            job.present = swapchain_ && window_ && !swapchainStale_ && !vfPaused;
+            job.twoStage = true;
+            job.cbStage2Npu = s.cmdStage2Npu;
+            job.cbStage2Fallback = s.cmdStage2Fallback;
+            job.stage1Fence = s.stage1Fence;
+            job.npuFrameId = curNpuFrameId;
+            job.npuInIdx = packInIdx;
+            job.npuOutIdx = packOutIdx;
+            job.npuW = g.rawW / 2;
+            job.npuH = g.rawH / 2;
+            job.npuCh = npuCh;
+            std::lock_guard<std::mutex> lk(submitMutex_);
+            submitJobs_.push_back(job);
+        }
     }
     submitCv_.notify_one();
 
@@ -1686,18 +1842,6 @@ bool VulkanEngine::processFrame(const FrameInput& in, int* encoderSlot) {
         std::lock_guard<std::mutex> lk(encoderMutex_);
         s.encoderHold = true;
         *encoderSlot = idx;
-    }
-    if (runNpuPack || useNpuUnpack) {
-        // Record metadata on the slot; the submit thread submits to NpuRunner
-        // ONLY after this slot's GPU fence signals (never right after recording).
-        s.npuPackInIdx = packInIdx;
-        s.npuPackOutIdx = packOutIdx;
-        s.npuPackFrameId = curNpuFrameId;
-        s.npuPackW = g.rawW / 2;
-        s.npuPackH = g.rawH / 2;
-        s.npuPackCh = npuCh;
-        s.npuUnpackOutIdx = unpackOutIdx;
-        s.npuPendingFence = true;
     }
     nextSlot_ = (nextSlot_ + 1) % kRingSize;
     pingParity_ ^= 1; // this frame's clean output is the next frame's history
