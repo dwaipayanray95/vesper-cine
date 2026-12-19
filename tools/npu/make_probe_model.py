@@ -1,13 +1,16 @@
-"""Build tiny 3-conv NPU Probe models for Vesper Cine's fixed quad shapes.
+"""Build tiny 3-conv residual NPU Probe .tflite models with plain TensorFlow.
 
-Shapes:
+Shapes (fixed, NHWC):
   - 16:9 crop mode: [1, 1128, 2000, 4]
   - 4:3  crop mode: [1, 1504, 2000, 4]
 
-Usage (in Google Colab or a Python env with torch + ai-edge-torch):
-  python tools/npu/make_probe_model.py --out-dir probe_models
+Usage:
+  pip install tensorflow
+  python tools/npu/make_probe_model.py --out-dir assets/npu
+  # Also emit fp16-weight variants:
+  python tools/npu/make_probe_model.py --out-dir assets/npu --fp16
   # Once you have Google Tensor SDK beta access:
-  python tools/npu/make_probe_model.py --out-dir probe_models --aot-target Tensor_G5
+  python tools/npu/make_probe_model.py --out-dir assets/npu --aot-target Tensor_G5
 """
 from __future__ import annotations
 
@@ -20,40 +23,36 @@ SHAPES = {
 }
 
 
-def build_probe_tflite(shape: tuple[int, int, int, int], out_path: Path, aot_target: str | None) -> None:
-    import torch
-    import torch.nn as nn
-
+def build_probe_tflite(
+    shape: tuple[int, int, int, int],
+    out_path: Path,
+    *,
+    fp16: bool = False,
+    aot_target: str | None = None,
+) -> None:
     try:
-        import ai_edge_torch
+        import tensorflow as tf
     except ImportError as exc:
         raise SystemExit(
-            "ai-edge-torch is not installed. Run in Google Colab:\n"
-            "  pip install torch ai-edge-torch"
+            "tensorflow is not installed. Install it with:\n"
+            "  pip install tensorflow"
         ) from exc
 
-    class ProbeNet(nn.Module):
-        def __init__(self, ch: int):
-            super().__init__()
-            self.net = nn.Sequential(
-                nn.Conv2d(ch, 16, 3, padding=1),
-                nn.ReLU(inplace=True),
-                nn.Conv2d(16, 16, 3, padding=1),
-                nn.ReLU(inplace=True),
-                nn.Conv2d(16, ch, 3, padding=1),
-            )
-
-        def forward(self, x_nhwc: torch.Tensor) -> torch.Tensor:
-            x = x_nhwc.permute(0, 3, 1, 2)
-            y = x + self.net(x)
-            return y.permute(0, 2, 3, 1)
-
     _, h, w, c = shape
-    model = ProbeNet(c).eval()
-    sample = torch.zeros((1, h, w, c), dtype=torch.float32)
-    edge_model = ai_edge_torch.convert(model, (sample,))
-    edge_model.export(str(out_path))
-    print(f"Exported probe model: {out_path}  shape={list(shape)}")
+    inp = tf.keras.Input(shape=(h, w, c), batch_size=1, dtype=tf.float32, name="input")
+    x = tf.keras.layers.Conv2D(16, 3, padding="same", activation="relu", name="conv1")(inp)
+    x = tf.keras.layers.Conv2D(16, 3, padding="same", activation="relu", name="conv2")(x)
+    delta = tf.keras.layers.Conv2D(c, 3, padding="same", name="conv3")(x)
+    out = tf.keras.layers.Add(name="residual_add")([inp, delta])
+    model = tf.keras.Model(inputs=inp, outputs=out, name=f"vesper_probe_{h}x{w}")
+
+    converter = tf.lite.TFLiteConverter.from_keras_model(model)
+    if fp16:
+        converter.optimizations = [tf.lite.Optimize.DEFAULT]
+        converter.target_spec.supported_types = [tf.float16]
+    tflite_bytes = converter.convert()
+    out_path.write_bytes(tflite_bytes)
+    print(f"Exported probe model: {out_path}  shape={list(shape)}  fp16={fp16}  size={len(tflite_bytes)} bytes")
 
     if aot_target:
         print(
@@ -63,13 +62,16 @@ def build_probe_tflite(shape: tuple[int, int, int, int], out_path: Path, aot_tar
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Build tiny NPU Probe .tflite models.")
-    ap.add_argument("--out-dir", type=Path, default=Path("probe_models"))
+    ap = argparse.ArgumentParser(description="Build tiny NPU Probe .tflite models with TensorFlow.")
+    ap.add_argument("--out-dir", type=Path, default=Path("assets/npu"))
+    ap.add_argument("--fp16", action="store_true", help="Also emit fp16-quantized variants.")
     ap.add_argument("--aot-target", type=str, default=None, help="e.g. Tensor_G5 or Tensor_G6")
     args = ap.parse_args()
     args.out_dir.mkdir(parents=True, exist_ok=True)
     for name, shape in SHAPES.items():
-        build_probe_tflite(shape, args.out_dir / f"probe_{name}.tflite", args.aot_target)
+        build_probe_tflite(shape, args.out_dir / f"probe_{name}.tflite", fp16=False, aot_target=args.aot_target)
+        if args.fp16:
+            build_probe_tflite(shape, args.out_dir / f"probe_{name}_fp16.tflite", fp16=True, aot_target=args.aot_target)
 
 
 if __name__ == "__main__":

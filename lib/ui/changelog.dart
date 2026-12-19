@@ -10,7 +10,7 @@ const changelog = <ChangelogEntry>[
   ChangelogEntry('0.31.0', [
     'Developer builds: new NPU Probe tool (Settings › Developer) using LiteRT 2.3.0 Kotlin CompiledModel to measure model latency on CPU and GPU (NPU reports "needs Tensor SDK access" until enabled)',
     'Device check now shows an informational NPU line (available / not detected + chip name); never blocks any phone',
-    'Behind the scenes: Phase 1A groundwork only — video output is unchanged (NPU frame path is on branch npu/phase-1b)',
+    'Behind the scenes (branch npu/phase-1b): pipelined non-blocking two-stage GPU <-> NPU hand-off (Stage 1 -> NPU -> Stage 2 NPU/fallback), 4 ring slots, and fixed GAT round-trip unit test',
   ]),
   ChangelogEntry('0.30.0', [
     'New: audio level meters. Two bars (left / right) under the record button: green up to -12 dB, amber to -6 dB, red above, and CLIP when the sound was too loud. Choose OFF, WHILE REC or ALWAYS in Settings › Audio (ALWAYS lets you set levels before a take; Android then shows its microphone-in-use dot)',

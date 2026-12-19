@@ -203,6 +203,31 @@ bool NpuRunner::submit(uint64_t frameId,
     return true;
 }
 
+void NpuRunner::setOnCompleteCallback(std::function<void()> cb) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    onComplete_ = std::move(cb);
+}
+
+bool NpuRunner::tryTakeResult(uint64_t frameId,
+                              NpuResult* out,
+                              std::vector<NpuResult>* staleOut) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    bool found = false;
+    for (auto it = readyQueue_.begin(); it != readyQueue_.end(); ) {
+        if (it->frameId == frameId && !found) {
+            if (out) *out = *it;
+            it = readyQueue_.erase(it);
+            found = true;
+        } else if (it->frameId < frameId) {
+            if (staleOut) staleOut->push_back(*it);
+            it = readyQueue_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    return found;
+}
+
 bool NpuRunner::pollResult(NpuResult* out) {
     std::lock_guard<std::mutex> lk(mutex_);
     if (readyQueue_.empty()) return false;
@@ -287,20 +312,25 @@ void NpuRunner::workerLoop() {
         if (ok) {
             lastLatencyMs_ = elapsed;
             ++completedFrames_;
-            std::lock_guard<std::mutex> lk(mutex_);
-            NpuResult res{job.frameId, job.inIdx, job.outIdx, elapsed};
-            const int delay = delayFrames_.load();
-            if (delay <= 0) {
-                readyQueue_.push_back(res);
-            } else {
-                // Hold results back by `delay` completed frames to simulate a slow NPU.
-                delayedQueue_.push_back(res);
-                while (static_cast<int>(delayedQueue_.size()) > delay) {
-                    readyQueue_.push_back(delayedQueue_.front());
-                    delayedQueue_.pop_front();
+            std::function<void()> cb;
+            {
+                std::lock_guard<std::mutex> lk(mutex_);
+                NpuResult res{job.frameId, job.inIdx, job.outIdx, elapsed};
+                const int delay = delayFrames_.load();
+                if (delay <= 0) {
+                    readyQueue_.push_back(res);
+                } else {
+                    // Hold results back by `delay` completed frames to simulate a slow NPU.
+                    delayedQueue_.push_back(res);
+                    while (static_cast<int>(delayedQueue_.size()) > delay) {
+                        readyQueue_.push_back(delayedQueue_.front());
+                        delayedQueue_.pop_front();
+                    }
                 }
+                cb = onComplete_;
+                readyCv_.notify_all();
             }
-            readyCv_.notify_all();
+            if (cb) cb();
         }
     }
 }

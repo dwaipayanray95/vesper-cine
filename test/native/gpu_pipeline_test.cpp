@@ -861,10 +861,53 @@ int main() {
             check(usedMix > 0 && lateMix > 0, "NPU NR mixed pattern exercises both NPU and fallback paths",
                   (usedMix > 0 && lateMix > 0) ? 1.0 : 0.0, 1.0);
 
+            // 5. Overlap + submit-thread non-blocking test:
+            //    Explicit frame budget = 120 ms, NPU delay = 0.8 * budget (96 ms),
+            //    using the REAL Stage-1-completion-relative deadline formula.
+            //    With pipelining, >= 90% of frames take the NPU path and the submit
+            //    thread never blocks inside a single wait call >= 2 ms.
+            constexpr int kOverlapFrames = 10;
+            constexpr double kOverlapBudgetMs = 120.0;
+            constexpr int kOverlapDelayMs = 96; // 0.8 * kOverlapBudgetMs
+            gpu.setNpuDeadlineMsOverride(-1.0);
+            gpu.setFrameBudgetMs(kOverlapBudgetMs);
+            gpu.npuRunner().setArtificialDelayMs(0);
+            gpu.setExperiments(0);
+            const auto tNormWall0 = std::chrono::steady_clock::now();
+            for (int f = 0; f < kOverlapFrames; ++f) {
+                ok = runFrame(gpu, makeNoisyRaw10(NpuPan(f * 12), 400 + f), panP, nullptr, tmp) && ok;
+            }
+            const double normWallMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tNormWall0).count();
+
+            gpu.resetMaxSubmitWaitMs();
+            const uint64_t usedBeforeOv = gpu.npuUsedFrames();
+            const uint64_t lateBeforeOv = gpu.npuLateFrames();
+            gpu.npuRunner().setArtificialDelayMs(kOverlapDelayMs);
+            gpu.setExperiments(VulkanEngine::kExpNpuNr);
+            const auto tOvWall0 = std::chrono::steady_clock::now();
+            for (int f = 0; f < kOverlapFrames; ++f) {
+                ok = runFrame(gpu, makeNoisyRaw10(NpuPan(f * 12), 400 + f), panP, nullptr, tmp) && ok;
+            }
+            const double ovWallMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tOvWall0).count();
+            const uint64_t usedOv = gpu.npuUsedFrames() - usedBeforeOv;
+            const uint64_t lateOv = gpu.npuLateFrames() - lateBeforeOv;
+            const double maxWaitMs = gpu.maxSubmitWaitMs();
+            const double normFps = (kOverlapFrames * 1000.0) / std::max(normWallMs, 1e-3);
+            const double ovFps = (kOverlapFrames * 1000.0) / std::max(ovWallMs, 1e-3);
+            std::printf("  NPU NR overlap (budget %.0f ms, delay %d ms): used=%llu/%d, late=%llu, fps %.1f vs normal %.1f, max submit wait %.2f ms\n",
+                        kOverlapBudgetMs, kOverlapDelayMs,
+                        static_cast<unsigned long long>(usedOv), kOverlapFrames,
+                        static_cast<unsigned long long>(lateOv), ovFps, normFps, maxWaitMs);
+            check(usedOv * 10 >= static_cast<uint64_t>(kOverlapFrames) * 9,
+                  "NPU NR overlap: >= 90% frames take NPU path at 0.8x budget delay",
+                  static_cast<double>(usedOv), static_cast<double>(kOverlapFrames));
+            check(maxWaitMs < 2.0, "NPU NR submit thread max single wait < 2.0 ms", maxWaitMs, 2.0);
+
             // Reset test hooks.
             gpu.npuRunner().setArtificialDelayMs(0);
             gpu.npuRunner().setArtificialDelayFrames(0);
             gpu.setNpuDeadlineMsOverride(-1.0);
+            gpu.setFrameBudgetMs(41.7);
             gpu.setAlignInterval(0);
         }
 #else

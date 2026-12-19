@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -119,6 +120,18 @@ public:
                 int height,
                 int channels);
 
+    // Callback invoked on the NPU worker thread whenever a job completes
+    // (used by VulkanEngine's pipelined submit thread to wake without polling).
+    void setOnCompleteCallback(std::function<void()> cb);
+
+    // Non-blocking check for a specific `frameId`.
+    // Returns true if `frameId` was found and popped into `out`.
+    // Older results (r.frameId < frameId) are popped into `staleOut` so the caller
+    // can reclaim their buffers; newer out-of-order results stay queued.
+    bool tryTakeResult(uint64_t frameId,
+                       NpuResult* out,
+                       std::vector<NpuResult>* staleOut = nullptr);
+
     // Non-blocking poll for any completed inference result.
     bool pollResult(NpuResult* out);
 
@@ -198,6 +211,7 @@ private:
     std::mutex mutex_;
     std::condition_variable cv_;
     std::condition_variable readyCv_;
+    std::function<void()> onComplete_;
     bool stop_ = false;
     std::deque<Job> pendingQueue_;
     std::deque<NpuResult> delayedQueue_;

@@ -69,7 +69,8 @@ struct FrameInput {
 //   initialize()/release()                   — control thread, while no frames are flowing
 class VulkanEngine {
 public:
-    static constexpr int kRingSize = 3;
+    // 4 ring slots so Stage 1 (N+1) + NPU (N) + Stage 2 (N-1) overlap with 1 slot of headroom.
+    static constexpr int kRingSize = 4;
 
     VulkanEngine() = default;
     ~VulkanEngine() { release(); }
@@ -135,13 +136,15 @@ public:
     static constexpr int kExpHqExactShading = 32;
     // Phase 1B: spatial NR on the NPU (Anscombe pack -> async NPU -> unpack -> TNR).
     static constexpr int kExpNpuNr = 64;
-    static constexpr int kNpuBufCount = 2;
+    static constexpr int kNpuBufCount = 3;
     void setExperiments(int mask) { experiments_ = mask; }
     NpuRunner& npuRunner() { return npuRunner_; }
     bool npuZeroCopy() const { return npuZeroCopy_.load(); }
     uint64_t npuLateFrames() const { return npuRunner_.lateFrames(); }
     uint64_t npuUsedFrames() const { return npuRunner_.usedFrames(); }
     void setNpuDeadlineMsOverride(double ms) { npuDeadlineMsOverride_ = ms; }
+    double maxSubmitWaitMs() const { return maxSubmitWaitMs_.load(); }
+    void resetMaxSubmitWaitMs() { maxSubmitWaitMs_ = 0.0; }
     bool npuShadersAvailable() const;
     bool npuBuffersReady() const { return npuBuffersReady_.load(); }
     void setNpuChannels(int channels) { npuChannels_ = (channels == 5) ? 5 : 4; }
@@ -301,6 +304,8 @@ private:
     std::atomic<int> npuChannels_{4};
     std::atomic<double> npuDeadlineMsOverride_{-1.0};
     std::atomic<double> stage2GpuMs_{6.0};
+    std::atomic<double> maxSubmitWaitMs_{0.0};
+    std::atomic<bool> submitInFlight_{false};
     uint64_t npuFrameId_ = 0;
     bool haveAhbExt_ = false;
     void requestNpuBuffersAsync(uint32_t quadW, uint32_t quadH, int channels);

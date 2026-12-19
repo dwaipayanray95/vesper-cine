@@ -70,12 +70,21 @@ def gat_forward(x: np.ndarray, a: np.ndarray, b: np.ndarray) -> np.ndarray:
     return np.where(use_gat, gat, lin).astype(np.float32)
 
 
-def gat_inverse(z: np.ndarray, a: np.ndarray, b: np.ndarray) -> np.ndarray:
-    """Closed-form unbiased inverse of the Generalised Anscombe Transform.
+def gat_inverse(
+    z: np.ndarray,
+    a: np.ndarray,
+    b: np.ndarray,
+    *,
+    exact: bool = False,
+) -> np.ndarray:
+    """Invert the Generalised Anscombe Transform.
 
-    Implements Mäkitalo & Foi (2013), "Optimal Inversion of the Generalized
-    Anscombe Transformation for Poisson-Gaussian Noise", IEEE TIP 22(10),
-    matching android/app/src/main/cpp/shaders/npu_unpack.comp.
+    When exact=True, applies the algebraic inverse (exact for noise-free values,
+    used for forward/inverse round-trip tests).
+    When exact=False (default), implements the closed-form unbiased inverse of
+    Mäkitalo & Foi (2013), "Optimal Inversion of the Generalized Anscombe
+    Transformation for Poisson-Gaussian Noise", IEEE TIP 22(10), matching
+    android/app/src/main/cpp/shaders/npu_unpack.comp.
     With z = (2/a)*sqrt(a*x + 3/8*a^2 + b), D = z directly in Poisson units.
     """
     z = np.asarray(z, dtype=np.float32)
@@ -83,22 +92,26 @@ def gat_inverse(z: np.ndarray, a: np.ndarray, b: np.ndarray) -> np.ndarray:
     b = np.asarray(b, dtype=np.float32)
     use_gat = a > 1e-8
     a_safe = np.where(use_gat, a, 1.0)
-    sigma2 = b / (a_safe * a_safe)
-    d = np.maximum(z, 0.0)
-    d_min = 2.0 * np.sqrt(0.375 + sigma2)
-    d_safe = np.where(d > d_min, d, np.maximum(d_min, 1e-6))
-    inv_d = 1.0 / d_safe
-    inv_d2 = inv_d * inv_d
-    sqrt32 = math.sqrt(1.5)
-    yp = (
-        0.25 * d_safe * d_safe
-        + 0.25 * sqrt32 * inv_d
-        - 1.375 * inv_d2
-        + 0.625 * sqrt32 * inv_d2 * inv_d
-        - 0.125
-        - sigma2
-    )
-    gat = np.where(d > d_min, np.maximum(a_safe * yp, 0.0), 0.0)
+    if exact:
+        t = 0.5 * a_safe * np.maximum(z, 0.0)
+        gat = np.maximum((t * t - 0.375 * a_safe * a_safe - b) / a_safe, 0.0)
+    else:
+        sigma2 = b / (a_safe * a_safe)
+        d = np.maximum(z, 0.0)
+        d_min = 2.0 * np.sqrt(0.375 + sigma2)
+        d_safe = np.where(d > d_min, d, np.maximum(d_min, 1e-6))
+        inv_d = 1.0 / d_safe
+        inv_d2 = inv_d * inv_d
+        sqrt32 = math.sqrt(1.5)
+        yp = (
+            0.25 * d_safe * d_safe
+            + 0.25 * sqrt32 * inv_d
+            - 1.375 * inv_d2
+            + 0.625 * sqrt32 * inv_d2 * inv_d
+            - 0.125
+            - sigma2
+        )
+        gat = np.where(d > d_min, np.maximum(a_safe * yp, 0.0), 0.0)
     lin = np.maximum(z * np.sqrt(np.maximum(b, 1e-12)), 0.0)
     return np.where(use_gat, gat, lin).astype(np.float32)
 
