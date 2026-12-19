@@ -62,6 +62,9 @@ class SettingsScreen extends StatefulWidget {
   final VoidCallback? onCaptureCalibration;
   final VoidCallback? onRunGpuBenchmark; // developer tool
   final VoidCallback? onRunGpuAbTest; // developer tool
+  final bool npuNr; // developer: experimental NPU noise reduction (kExpNpuNr)
+  final ValueChanged<bool>? onNpuNrChanged;
+  final VoidCallback? onRunNpuProbe; // developer: NPU latency + fallback probe
   final bool tapLocks;
   final ValueChanged<bool> onTapLocksChanged;
   final bool tapSetsExposure;
@@ -127,6 +130,9 @@ class SettingsScreen extends StatefulWidget {
     this.onCaptureCalibration,
     this.onRunGpuBenchmark,
     this.onRunGpuAbTest,
+    this.npuNr = false,
+    this.onNpuNrChanged,
+    this.onRunNpuProbe,
     required this.tapLocks,
     required this.onTapLocksChanged,
     required this.tapSetsExposure,
@@ -158,6 +164,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   late int codec = widget.codec;
   late int recordQuality = widget.recordQuality;
+  late bool npuNr = widget.npuNr;
 
   // Mirrors recorder.cpp: 1080p, 0.9 (HEVC) / 0.63 (AV1) bits per pixel per frame x quality.
   String get _bitrateLabel {
@@ -836,6 +843,26 @@ class _SettingsScreenState extends State<SettingsScreen> {
       'GPU A/B Test',
       'Each speed-up experiment against the normal path, in alternating blocks so heat cancels out (~35 s, best at 60 fps)',
       _button('RUN', widget.onRunGpuAbTest, icon: Icons.compare_arrows),
+    ),
+    _settingRow(
+      'NPU Noise Reduction',
+      npuNr
+          ? 'ON (experimental): Anscombe pack -> async NPU -> unpack -> TNR (falls back to GPU clean if late)'
+          : 'OFF (default): standard GPU noise reduction path',
+      Segmented(
+        options: const ['OFF', 'ON'],
+        selected: npuNr ? 1 : 0,
+        onSelected: (i) {
+          final on = i == 1;
+          setState(() => npuNr = on);
+          widget.onNpuNrChanged?.call(on);
+        },
+      ),
+    ),
+    _settingRow(
+      'NPU Probe',
+      'Runs the test model 100x at the current crop shape and reports latency, accelerator, CPU-fallback check and I/O types (log tag Vesper_NPU)',
+      _button('RUN', widget.onRunNpuProbe, icon: Icons.memory),
     ),
     if (onCaptureCalibration != null)
       _settingRow(

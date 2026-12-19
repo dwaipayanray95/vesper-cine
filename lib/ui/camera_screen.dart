@@ -492,9 +492,12 @@ class _CameraScreenState extends State<CameraScreen> with SingleTickerProviderSt
     ('All on, + HQ load', 7),
     ('All on, + HQ load+demos', 8),
   ];
-  // Opt-in experiments: (label, VulkanEngine::kExp* bit). None pending
-  // (0.14.1: wide HQ tiles became the default, -1.4 ms).
-  static const List<(String, int)> _benchExperiments = [];
+  static const int _kExpNpuNr = 64;
+  // Opt-in experiments: (label, VulkanEngine::kExp* bit).
+  static const List<(String, int)> _benchExperiments = [
+    ('NPU NR', _kExpNpuNr),
+  ];
+  bool _npuNr = false; // Developer switch (kExpNpuNr, off by default).
   // The guard's first step: motion search every 4th frame instead of every 2nd.
   static const _benchAlignReduced = 'All on, align every 4th';
 
@@ -648,6 +651,46 @@ class _CameraScreenState extends State<CameraScreen> with SingleTickerProviderSt
         actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('OK'))],
       ),
     );
+  }
+
+  // --- NPU Probe (developer tool, Phase 1A) --------------------------------
+  // Runs a tiny probe model (or the built-in identity stand-in when LiteRT
+  // isn't compiled in) 100x at the current crop shape and reports latency,
+  // accelerator, CPU-fallback check and I/O types.
+  Future<void> _runNpuProbe() async {
+    if (_benchmarking || _recording) return;
+    setState(() => _benchmarking = true);
+    try {
+      final info = _deviceInfoMap ?? await _engine.deviceInfo();
+      _deviceInfoMap = info;
+      final soc = (info?['socModel'] as String?) ?? (info?['hardware'] as String?) ?? '';
+      if (soc.isNotEmpty) _engine.npuSetChip(soc);
+      final started = _engine.npuProbeStart(modelPath: '', runs: 100, cropMode: _cropMode);
+      if (!started) {
+        if (mounted) _showBenchResults('NPU Probe', ['Probe could not start (already running or engine unavailable).']);
+        return;
+      }
+      Map<String, dynamic> res = const {'running': true};
+      for (var i = 0; i < 600; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+        res = _engine.npuProbeResult();
+        if (res['running'] != true) break;
+      }
+      final lines = <String>[
+        'Chip: ${soc.isEmpty ? 'unknown' : soc}',
+        'LiteRT compiled in: ${res['litertCompiled'] == true ? 'yes' : 'no (identity stand-in)'}',
+        'Accelerator: ${res['accelerator'] ?? 'unknown'}',
+        'Probably CPU: ${res['probablyCpu'] == true ? 'YES' : 'no'}',
+        'Init: ${(res['initMs'] as num?)?.toStringAsFixed(2) ?? '-'} ms',
+        'Latency: median ${(res['medianMs'] as num?)?.toStringAsFixed(2) ?? '-'} ms, p95 ${(res['p95Ms'] as num?)?.toStringAsFixed(2) ?? '-'} ms (CPU baseline ${(res['cpuMedianMs'] as num?)?.toStringAsFixed(2) ?? '-'} ms)',
+        'I/O: ${res['inputType'] ?? '-'} / ${res['outputType'] ?? '-'} ${res['inputShape'] ?? ''}',
+        if ((res['error'] as String?)?.isNotEmpty == true) 'Error: ${res['error']}',
+      ];
+      _engine.log('NPU Probe result: ${lines.join(' | ')}', tag: 'Vesper_NPU');
+      if (mounted) _showBenchResults('NPU Probe', lines);
+    } finally {
+      if (mounted) setState(() => _benchmarking = false);
+    }
   }
 
   // --- GPU A/B test (developer tool) ---------------------------------------
@@ -964,7 +1007,17 @@ class _CameraScreenState extends State<CameraScreen> with SingleTickerProviderSt
       final cameras = _engine.enumerateCameras();
       final gpu = _engine.gpuInfo() ?? const GpuInfo();
       final encoders = await _engine.encoderCheck(kCheckFps);
-      final items = evaluateStatic(cameras: cameras, gpu: gpu, encoders: encoders, pretend: _pretend);
+      final socModel = (info?['socModel'] as String?) ?? (info?['hardware'] as String?) ?? '';
+      if (socModel.isNotEmpty) _engine.npuSetChip(socModel);
+      final npuAvailable = info?['npuAvailable'] as bool?;
+      final items = evaluateStatic(
+        cameras: cameras,
+        gpu: gpu,
+        encoders: encoders,
+        pretend: _pretend,
+        npuAvailable: npuAvailable,
+        socModel: socModel,
+      );
       for (final i in items) {
         _engine.log('Device check: ${i.title}: ${i.level.name.toUpperCase()} - ${i.text}', tag: 'Vesper_UI');
       }
@@ -2082,6 +2135,18 @@ class _CameraScreenState extends State<CameraScreen> with SingleTickerProviderSt
               ? () {
                   Navigator.of(context).pop();
                   _runGpuAbTest();
+                }
+              : null,
+          npuNr: _npuNr,
+          onNpuNrChanged: (val) {
+            setState(() => _npuNr = val);
+            _engine.setExperiments(val ? _kExpNpuNr : 0);
+            _engine.log('NPU Noise Reduction: ${val ? 'ON' : 'OFF'} (kExpNpuNr)', tag: 'Vesper_NPU');
+          },
+          onRunNpuProbe: !_recording
+              ? () {
+                  Navigator.of(context).pop();
+                  _runNpuProbe();
                 }
               : null,
           tapLocks: _tapLocks,

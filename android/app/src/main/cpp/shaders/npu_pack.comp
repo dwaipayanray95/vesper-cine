@@ -1,0 +1,86 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// NPU pack pass (Phase 1B):
+// Converts the half-res quad image (RGBA16F) into a packed IEEE fp16 NHWC buffer
+// [1, quadH, quadW, 4] (or 5 channels when the model wants a noise-level map)
+// using the Generalised Anscombe Transform (GAT) per channel so noise sigma ~= 1
+// everywhere across shadows, midtones and lens-shaded corners.
+//
+// Packed as uint pairs via packHalf2x16 so it works on all Vulkan 1.1 drivers
+// (including lavapipe) without requiring VK_KHR_16bit_storage.
+layout(local_size_x = 16, local_size_y = 8) in;
+
+#include "frame_params.glsl"
+
+layout(set = 0, binding = 1, rgba16f) uniform readonly image2D quadIn;
+layout(std430, set = 0, binding = 2) writeonly buffer NpuInBuffer {
+    uint data[];
+} npuIn;
+
+layout(push_constant) uniform NpuPush {
+    int channels; // 4: (T(R), T(G), T(B), alpha); 5: adds noise level map
+} pc;
+
+float gatForward(float x, float a, float b) {
+    float xc = max(x, 0.0);
+    if (a > 1e-8) {
+        return (2.0 / a) * sqrt(max(a * xc + 0.375 * a * a + b, 0.0));
+    }
+    return xc / sqrt(max(b, 1e-12));
+}
+
+void main() {
+    ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = P.quadInfo.xy;
+    if (q.x >= size.x || q.y >= size.y) return;
+
+    vec4 c = imageLoad(quadIn, q);
+    if (any(isnan(c.rgb)) || any(isinf(c.rgb))) c.rgb = vec3(0.0);
+    float gShade = c.a > 0.5 ? 1.0 : max(c.a * 10.0, 1.0);
+
+    vec3 g = P.wbGains.rgb * gShade;
+    vec3 a = P.noise.z * g;
+    vec3 b = max(P.noise.w * g * g, vec3(1e-7));
+
+    vec3 z;
+    z.r = gatForward(c.r, a.r, b.r);
+    z.g = gatForward(c.g, a.g, b.g);
+    z.b = gatForward(c.b, a.b, b.b);
+
+    uint idx = uint(q.y * size.x + q.x);
+    if (pc.channels == 4) {
+        uint base = idx * 2u;
+        npuIn.data[base + 0u] = packHalf2x16(vec2(z.r, z.g));
+        npuIn.data[base + 1u] = packHalf2x16(vec2(z.b, c.a));
+    } else {
+        // 5-channel layout (2 pixels = 10 fp16 = 5 uints). To avoid a race on
+        // the shared word 2, the even pixel thread writes both pixels of the pair.
+        if ((idx & 1u) != 0u) return;
+        float sigmaG0 = sqrt(max(a.g * max(dot(c.rgb, vec3(0.25, 0.5, 0.25)), 0.0) + b.g, 1e-7));
+        vec3 z1 = z;
+        float a1 = c.a;
+        float sigmaG1 = sigmaG0;
+        uint idx1 = idx + 1u;
+        uint total = uint(size.x * size.y);
+        if (idx1 < total) {
+            ivec2 q1 = ivec2(int(idx1 % uint(size.x)), int(idx1 / uint(size.x)));
+            vec4 c1 = imageLoad(quadIn, q1);
+            if (any(isnan(c1.rgb)) || any(isinf(c1.rgb))) c1.rgb = vec3(0.0);
+            float gShade1 = c1.a > 0.5 ? 1.0 : max(c1.a * 10.0, 1.0);
+            vec3 g1 = P.wbGains.rgb * gShade1;
+            vec3 a1v = P.noise.z * g1;
+            vec3 b1v = max(P.noise.w * g1 * g1, vec3(1e-7));
+            z1.r = gatForward(c1.r, a1v.r, b1v.r);
+            z1.g = gatForward(c1.g, a1v.g, b1v.g);
+            z1.b = gatForward(c1.b, a1v.b, b1v.b);
+            a1 = c1.a;
+            sigmaG1 = sqrt(max(a1v.g * max(dot(c1.rgb, vec3(0.25, 0.5, 0.25)), 0.0) + b1v.g, 1e-7));
+        }
+        uint base = (idx >> 1u) * 5u;
+        npuIn.data[base + 0u] = packHalf2x16(vec2(z.r, z.g));
+        npuIn.data[base + 1u] = packHalf2x16(vec2(z.b, c.a));
+        npuIn.data[base + 2u] = packHalf2x16(vec2(sigmaG0, z1.r));
+        npuIn.data[base + 3u] = packHalf2x16(vec2(z1.g, z1.b));
+        npuIn.data[base + 4u] = packHalf2x16(vec2(a1, sigmaG1));
+    }
+}

@@ -246,9 +246,14 @@ class MainActivity : FlutterActivity() {
                 "deviceInfo" -> {
                     val dir = java.io.File(getExternalFilesDir(null), "calibration").apply { mkdirs() }
                     val pkg = packageManager.getPackageInfo(packageName, 0)
+                    val socModel = if (Build.VERSION.SDK_INT >= 31) Build.SOC_MODEL else Build.HARDWARE
+                    val socLower = "${socModel} ${Build.HARDWARE}".lowercase(Locale.US)
+                    val npuAvailable = socLower.contains("tensor g5") || socLower.contains("tensor g6") ||
+                        socLower.contains("laguna") || socLower.contains("malibu")
                     result.success(mapOf("model" to Build.MODEL, "device" to Build.DEVICE, "calibrationDir" to dir.absolutePath, "filesDir" to filesDir.absolutePath,
                         "version" to (pkg.versionName ?: ""), "build" to pkg.longVersionCode.toString(), "android" to Build.VERSION.RELEASE,
-                        "sdk" to Build.VERSION.SDK_INT, "manufacturer" to Build.MANUFACTURER))
+                        "sdk" to Build.VERSION.SDK_INT, "manufacturer" to Build.MANUFACTURER,
+                        "socModel" to socModel, "hardware" to Build.HARDWARE, "npuAvailable" to npuAvailable))
                 }
                 "sendCalibration" -> {
                     result.success(

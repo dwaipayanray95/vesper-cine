@@ -129,6 +129,7 @@ class EngineStatus {
   final String calSweepResult; // base path of the last sweep written (<base>.json, <base>_ref.*)
   final String calSweepError;
   final String calSweepStage; // e.g. "ISO 400 · 1/1000 s"
+  final int npuLate; // frames where NPU result was late and GPU clean ran instead
 
   EngineStatus.fromJson(Map<String, dynamic> j)
     : streaming = j['streaming'] as bool,
@@ -170,7 +171,8 @@ class EngineStatus {
       calSweep = (j['calSweep'] as num?)?.toDouble() ?? -1,
       calSweepResult = (j['calSweepResult'] as String?) ?? '',
       calSweepError = (j['calSweepError'] as String?) ?? '',
-      calSweepStage = (j['calSweepStage'] as String?) ?? '';
+      calSweepStage = (j['calSweepStage'] as String?) ?? '',
+      npuLate = (j['npuLate'] as int?) ?? 0;
 }
 
 /// Luma scopes of the recorded Apple Log signal (see vesper_get_scopes).
@@ -319,6 +321,10 @@ class VesperNative {
   late final int Function(Pointer<Utf8>, int) _gpuInfo;
   late final void Function(int) _setBudgetGuard;
   late final void Function(int) _setExperiments;
+  late final void Function(Pointer<Utf8>) _npuSetChip;
+  late final int Function(Pointer<Utf8>, int) _npuInfo;
+  late final int Function(Pointer<Utf8>, int, int) _npuProbeStart;
+  late final int Function(Pointer<Utf8>, int) _npuProbeResult;
   late final void Function(int) _setViewfinderPaused;
   late final void Function(int) _setAlignInterval;
   late final void Function(int) _setRepeatPass;
@@ -432,6 +438,10 @@ class VesperNative {
       _setNativeIsos = _lib.lookupFunction<Void Function(Int32, Int32), void Function(int, int)>('vesper_set_native_isos');
       _setBudgetGuard = _lib.lookupFunction<Void Function(Int32), void Function(int)>('vesper_set_budget_guard');
       _setExperiments = _lib.lookupFunction<Void Function(Int32), void Function(int)>('vesper_set_experiments');
+      _npuSetChip = _lib.lookupFunction<Void Function(Pointer<Utf8>), void Function(Pointer<Utf8>)>('vesper_npu_set_chip');
+      _npuInfo = _lib.lookupFunction<Int32 Function(Pointer<Utf8>, Int32), int Function(Pointer<Utf8>, int)>('vesper_npu_info');
+      _npuProbeStart = _lib.lookupFunction<Int32 Function(Pointer<Utf8>, Int32, Int32), int Function(Pointer<Utf8>, int, int)>('vesper_npu_probe_start');
+      _npuProbeResult = _lib.lookupFunction<Int32 Function(Pointer<Utf8>, Int32), int Function(Pointer<Utf8>, int)>('vesper_npu_probe_result');
       _setViewfinderPaused =
           _lib.lookupFunction<Void Function(Int32), void Function(int)>('vesper_set_viewfinder_paused');
       _setAlignInterval = _lib.lookupFunction<Void Function(Int32), void Function(int)>('vesper_set_align_interval');
@@ -768,6 +778,60 @@ class VesperNative {
   /// GPU benchmark A/B: opt-in optimisation experiments (bit mask, see
   /// VulkanEngine::kExp*); 0 = the proven GPU path.
   void setExperiments(int mask) => _loaded ? _setExperiments(mask) : null;
+
+  /// Informational chip string from Kotlin Build.SOC_MODEL / HARDWARE for NPU logs.
+  void npuSetChip(String chip) {
+    if (!_loaded) return;
+    final p = chip.toNativeUtf8();
+    try {
+      _npuSetChip(p);
+    } finally {
+      calloc.free(p);
+    }
+  }
+
+  /// Current NPU runner metadata JSON (chip, LiteRT compiled, stand-in, latency, lateFrames).
+  Map<String, dynamic> npuInfo() {
+    if (!_loaded) return const {};
+    const maxLen = 2048;
+    final buf = calloc<Uint8>(maxLen).cast<Utf8>();
+    try {
+      final n = _npuInfo(buf, maxLen);
+      if (n <= 0) return const {};
+      return jsonDecode(buf.toDartString()) as Map<String, dynamic>;
+    } catch (_) {
+      return const {};
+    } finally {
+      calloc.free(buf);
+    }
+  }
+
+  /// Starts the asynchronous NPU Probe (default 100 runs on the crop mode's fixed shape).
+  bool npuProbeStart({String modelPath = '', int runs = 100, int cropMode = 0}) {
+    if (!_loaded) return false;
+    final p = modelPath.toNativeUtf8();
+    try {
+      return _npuProbeStart(p, runs, cropMode) != 0;
+    } finally {
+      calloc.free(p);
+    }
+  }
+
+  /// Polls the NPU Probe result JSON (`{'running': true}` while in progress).
+  Map<String, dynamic> npuProbeResult() {
+    if (!_loaded) return const {'ok': false, 'running': false, 'error': 'native engine unavailable'};
+    const maxLen = 4096;
+    final buf = calloc<Uint8>(maxLen).cast<Utf8>();
+    try {
+      final n = _npuProbeResult(buf, maxLen);
+      if (n <= 0) return const {'ok': false, 'running': false, 'error': 'empty probe result'};
+      return jsonDecode(buf.toDartString()) as Map<String, dynamic>;
+    } catch (e) {
+      return {'ok': false, 'running': false, 'error': '$e'};
+    } finally {
+      calloc.free(buf);
+    }
+  }
 
   /// GPU benchmark: motion search every n-th frame (0 = automatic, the guard decides).
   void setAlignInterval(int n) => _loaded ? _setAlignInterval(n) : null;

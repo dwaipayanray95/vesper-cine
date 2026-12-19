@@ -1,0 +1,73 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// NPU unpack pass (Phase 1B):
+// Converts the NPU model's fp16 NHWC output back to linear white-balanced RGB
+// via the algebraic inverse of the Generalised Anscombe Transform (GAT).
+// Clipped highlights (original quad alpha > 0.5) pass through untouched.
+layout(local_size_x = 16, local_size_y = 8) in;
+
+#include "frame_params.glsl"
+
+layout(set = 0, binding = 1, rgba16f) uniform readonly image2D quadOrig;
+layout(std430, set = 0, binding = 2) readonly buffer NpuOutBuffer {
+    uint data[];
+} npuOut;
+layout(set = 0, binding = 3, rgba16f) uniform writeonly image2D quadOut;
+
+layout(push_constant) uniform NpuPush {
+    int channels; // 4 or 5
+} pc;
+
+float gatInverse(float z, float a, float b) {
+    if (a > 1e-8) {
+        float halfAz = 0.5 * a * z;
+        return max((halfAz * halfAz - 0.375 * a * a - b) / a, 0.0);
+    }
+    return max(z * sqrt(max(b, 1e-12)), 0.0);
+}
+
+void main() {
+    ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = P.quadInfo.xy;
+    if (q.x >= size.x || q.y >= size.y) return;
+
+    vec4 orig = imageLoad(quadOrig, q);
+    // Clipped highlights (alpha == 1.0) pass through bit-exactly untouched.
+    if (orig.a > 0.5) {
+        imageStore(quadOut, q, orig);
+        return;
+    }
+
+    uint idx = uint(q.y * size.x + q.x);
+    vec3 z;
+    if (pc.channels == 4) {
+        uint base = idx * 2u;
+        vec2 p0 = unpackHalf2x16(npuOut.data[base + 0u]);
+        vec2 p1 = unpackHalf2x16(npuOut.data[base + 1u]);
+        z = vec3(p0.x, p0.y, p1.x);
+    } else {
+        uint base = (idx >> 1u) * 5u;
+        if ((idx & 1u) == 0u) {
+            vec2 p0 = unpackHalf2x16(npuOut.data[base + 0u]);
+            vec2 p1 = unpackHalf2x16(npuOut.data[base + 1u]);
+            z = vec3(p0.x, p0.y, p1.x);
+        } else {
+            vec2 p2 = unpackHalf2x16(npuOut.data[base + 2u]);
+            vec2 p3 = unpackHalf2x16(npuOut.data[base + 3u]);
+            z = vec3(p2.y, p3.x, p3.y);
+        }
+    }
+
+    float gShade = max(orig.a * 10.0, 1.0);
+    vec3 g = P.wbGains.rgb * gShade;
+    vec3 a = P.noise.z * g;
+    vec3 b = max(P.noise.w * g * g, vec3(1e-7));
+
+    vec3 rgb;
+    rgb.r = gatInverse(z.r, a.r, b.r);
+    rgb.g = gatInverse(z.g, a.g, b.g);
+    rgb.b = gatInverse(z.b, a.b, b.b);
+
+    if (any(isnan(rgb)) || any(isinf(rgb))) rgb = orig.rgb;
+    imageStore(quadOut, q, vec4(rgb, orig.a));
+}

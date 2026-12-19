@@ -255,6 +255,8 @@ List<CheckItem> evaluateStatic({
   required GpuInfo gpu,
   required List<EncoderCaps> encoders,
   Pretend pretend = Pretend.off,
+  bool? npuAvailable,
+  String socModel = '',
 }) {
   final items = <CheckItem>[];
 
@@ -274,6 +276,17 @@ List<CheckItem> evaluateStatic({
       _ => const CheckItem('hq', CheckLevel.warn, 'HQ oversampling',
           'Not supported by this GPU: the image will be a little less sharp.'),
     });
+  }
+  if (npuAvailable != null) {
+    final chip = socModel.isEmpty ? 'unknown chip' : socModel;
+    items.add(CheckItem(
+      'npu',
+      CheckLevel.info,
+      'NPU (AI chip)',
+      npuAvailable
+          ? 'Yes ($chip) — experimental NPU noise reduction is available in Developer settings.'
+          : 'No ($chip) — GPU noise reduction is used.',
+    ));
   }
 
   // -- Camera ---------------------------------------------------------------

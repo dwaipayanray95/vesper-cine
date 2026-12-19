@@ -3,6 +3,7 @@
 #define VK_USE_PLATFORM_ANDROID_KHR 1
 #include <vulkan/vulkan.h>
 #include "app_log.h"
+#include "npu_runner.h"
 #include <android/native_window.h>
 #include <android/log.h>
 
@@ -127,7 +128,15 @@ public:
     // HQ lens shading exactly per raw pixel: the GPU test's reference for the
     // default corner interpolation (too slow for use: +3.2 ms on the phone).
     static constexpr int kExpHqExactShading = 32;
+    // Phase 1B: spatial NR on the NPU (Anscombe pack -> async NPU -> unpack -> TNR).
+    static constexpr int kExpNpuNr = 64;
     void setExperiments(int mask) { experiments_ = mask; }
+    NpuRunner& npuRunner() { return npuRunner_; }
+    bool npuZeroCopy() const { return npuZeroCopy_.load(); }
+    uint64_t npuLateFrames() const { return npuRunner_.lateFrames(); }
+    bool npuShadersAvailable() const;
+    void setNpuChannels(int channels) { npuChannels_ = (channels == 5) ? 5 : 4; }
+    int npuChannels() const { return npuChannels_.load(); }
     // GPU benchmark: run the motion search every n-th frame (2 = normal,
     // 4 = the guard's reduced rate); 0 = automatic (guard decides).
     void setAlignInterval(int n) { alignInterval_ = n; }
@@ -232,6 +241,30 @@ private:
     VkPipeline alignPipe_ = VK_NULL_HANDLE;
     VkPipelineLayout unpackPipeLayout_ = VK_NULL_HANDLE, cleanPipeLayout_ = VK_NULL_HANDLE, renderPipeLayout_ = VK_NULL_HANDLE;
     VkPipeline unpackPipe_ = VK_NULL_HANDLE, cleanPipe_ = VK_NULL_HANDLE, renderPipe_ = VK_NULL_HANDLE;
+    VkDescriptorSetLayout npuPackLayout_ = VK_NULL_HANDLE, npuUnpackLayout_ = VK_NULL_HANDLE;
+    VkPipelineLayout npuPackPipeLayout_ = VK_NULL_HANDLE, npuUnpackPipeLayout_ = VK_NULL_HANDLE;
+    VkPipeline npuPackPipe_ = VK_NULL_HANDLE, npuUnpackPipe_ = VK_NULL_HANDLE;
+    VkDescriptorSet npuPackSet_ = VK_NULL_HANDLE, npuUnpackSet_ = VK_NULL_HANDLE;
+    VkDescriptorSet npuCleanSets_[2] = {}; // cleanSets reading npuCleanImage_ instead of quadImage_
+    Image npuCleanImage_;
+    struct NpuSharedBuffer {
+        Buffer vk;
+        AHardwareBuffer* ahb = nullptr;
+        bool zeroCopy = false;
+    };
+    NpuSharedBuffer npuInBuf_, npuOutBuf_;
+    NpuRunner npuRunner_;
+    std::atomic<bool> npuZeroCopy_{false};
+    std::atomic<int> npuChannels_{4};
+    bool npuInFlight_ = false;
+    bool npuReady_ = false;
+    uint64_t npuFrameId_ = 0;
+    bool haveAhbExt_ = false;
+    bool ensureNpuBuffers(uint32_t quadW, uint32_t quadH, int channels);
+    void destroyNpuBuffers();
+    bool createNpuSharedBuffer(VkDeviceSize bytes, NpuSharedBuffer& out);
+    void destroyNpuSharedBuffer(NpuSharedBuffer& b);
+    void writeNpuDescriptors(Slot& s);
     std::atomic<int> experiments_{0}, repeatPass_{-1}, alignInterval_{0};
     // Benchmark experiments / probes (VK_NULL_HANDLE where the variant doesn't apply: HQ ones need fp16 + R16F).
     VkPipeline greenProbe1Pipe_ = VK_NULL_HANDLE, greenProbe2Pipe_ = VK_NULL_HANDLE, greenExactPipe_ = VK_NULL_HANDLE;

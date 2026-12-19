@@ -11,6 +11,14 @@
 #include "shaders/green_fp16_probe1_spv.h"
 #include "shaders/green_fp16_probe2_spv.h"
 #include "shaders/green_fp16_exact_spv.h"
+#include <android/hardware_buffer.h>
+#if defined(__has_include)
+#if __has_include("shaders/npu_pack_spv.h") && __has_include("shaders/npu_unpack_spv.h")
+#define VESPER_HAVE_NPU_SPV 1
+#include "shaders/npu_pack_spv.h"
+#include "shaders/npu_unpack_spv.h"
+#endif
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -145,8 +153,18 @@ bool VulkanEngine::createInstanceAndDevice() {
     std::vector<VkExtensionProperties> devExts(n);
     vkEnumerateDeviceExtensionProperties(physical_, nullptr, &n, devExts.data());
     haveSwapchainExt_ = haveSurfaceExt_ && hasExtension(devExts, VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+#ifdef VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME
+    haveAhbExt_ = hasExtension(devExts, VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME);
+#else
+    haveAhbExt_ = false;
+#endif
     std::vector<const char*> devEnabled;
     if (haveSwapchainExt_) devEnabled.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+#ifdef VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME
+    if (haveAhbExt_) {
+        devEnabled.push_back(VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME);
+    }
+#endif
 
     // 16-bit shader arithmetic (faster HQ pass) when the GPU supports it.
     VkPhysicalDeviceShaderFloat16Int8FeaturesKHR f16{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES_KHR};
@@ -236,6 +254,10 @@ bool VulkanEngine::createPipelines() {
     if (!layoutFor({VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
                     VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
                     VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, greenLayout_)) return false;
+    if (!layoutFor({VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                    VK_DESCRIPTOR_TYPE_STORAGE_BUFFER}, npuPackLayout_)) return false;
+    if (!layoutFor({VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                    VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, npuUnpackLayout_)) return false;
     {
         // HQ oversampling needs an R16F image that is both writable and linearly filterable.
         const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
@@ -259,16 +281,29 @@ bool VulkanEngine::createPipelines() {
     }
 
     VkDescriptorPoolSize sizes[] = {
-        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 10 * kRingSize},
-        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 10 * kRingSize},
-        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 26 * kRingSize},
+        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 10 * kRingSize + 4},
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 10 * kRingSize + 4},
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 26 * kRingSize + 8},
         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 10 * kRingSize},
     };
     VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    dpi.maxSets = 8 * kRingSize; // unpack + green, and render/clean/align per ping-pong parity
+    dpi.maxSets = 8 * kRingSize + 4; // unpack + green, render/clean/align per parity, plus NPU sets
     dpi.poolSizeCount = 4;
     dpi.pPoolSizes = sizes;
     if (vkCreateDescriptorPool(device_, &dpi, nullptr, &descPool_) != VK_SUCCESS) return false;
+    {
+        VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        ai.descriptorPool = descPool_;
+        ai.descriptorSetCount = 1;
+        ai.pSetLayouts = &npuPackLayout_;
+        if (vkAllocateDescriptorSets(device_, &ai, &npuPackSet_) != VK_SUCCESS) return false;
+        ai.pSetLayouts = &npuUnpackLayout_;
+        if (vkAllocateDescriptorSets(device_, &ai, &npuUnpackSet_) != VK_SUCCESS) return false;
+        for (int par = 0; par < 2; ++par) {
+            ai.pSetLayouts = &cleanLayout_;
+            if (vkAllocateDescriptorSets(device_, &ai, &npuCleanSets_[par]) != VK_SUCCESS) return false;
+        }
+    }
     for (auto& s : slots_) {
         VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
         ai.descriptorPool = descPool_;
@@ -333,7 +368,12 @@ bool VulkanEngine::createPipelines() {
            (!fp16_ || hqFormat_ != VK_FORMAT_R16_SFLOAT ||
             (makePipe(kGreenFp16ExactSpv, sizeof(kGreenFp16ExactSpv), greenLayout_, greenPipeLayout_, greenExactPipe_) &&
              makePipe(kGreenFp16Probe1Spv, sizeof(kGreenFp16Probe1Spv), greenLayout_, greenPipeLayout_, greenProbe1Pipe_) &&
-             makePipe(kGreenFp16Probe2Spv, sizeof(kGreenFp16Probe2Spv), greenLayout_, greenPipeLayout_, greenProbe2Pipe_)));
+             makePipe(kGreenFp16Probe2Spv, sizeof(kGreenFp16Probe2Spv), greenLayout_, greenPipeLayout_, greenProbe2Pipe_)))
+#ifdef VESPER_HAVE_NPU_SPV
+           && makePipe(kNpu_packSpv, sizeof(kNpu_packSpv), npuPackLayout_, npuPackPipeLayout_, npuPackPipe_, sizeof(int32_t))
+           && makePipe(kNpu_unpackSpv, sizeof(kNpu_unpackSpv), npuUnpackLayout_, npuUnpackPipeLayout_, npuUnpackPipe_, sizeof(int32_t))
+#endif
+           ;
 }
 
 void VulkanEngine::release() {
@@ -364,6 +404,16 @@ void VulkanEngine::release() {
     if (cleanPipe_) vkDestroyPipeline(device_, cleanPipe_, nullptr);
     if (alignPipe_) vkDestroyPipeline(device_, alignPipe_, nullptr);
     if (greenPipe_) vkDestroyPipeline(device_, greenPipe_, nullptr);
+    if (npuPackPipe_) vkDestroyPipeline(device_, npuPackPipe_, nullptr);
+    if (npuUnpackPipe_) vkDestroyPipeline(device_, npuUnpackPipe_, nullptr);
+    if (npuPackPipeLayout_) vkDestroyPipelineLayout(device_, npuPackPipeLayout_, nullptr);
+    if (npuUnpackPipeLayout_) vkDestroyPipelineLayout(device_, npuUnpackPipeLayout_, nullptr);
+    if (npuPackLayout_) vkDestroyDescriptorSetLayout(device_, npuPackLayout_, nullptr);
+    if (npuUnpackLayout_) vkDestroyDescriptorSetLayout(device_, npuUnpackLayout_, nullptr);
+    npuPackPipe_ = npuUnpackPipe_ = VK_NULL_HANDLE;
+    npuPackPipeLayout_ = npuUnpackPipeLayout_ = VK_NULL_HANDLE;
+    npuPackLayout_ = npuUnpackLayout_ = VK_NULL_HANDLE;
+    npuRunner_.shutdown();
     for (VkPipeline* p : {&greenProbe1Pipe_, &greenProbe2Pipe_, &greenExactPipe_}) {
         if (*p) vkDestroyPipeline(device_, *p, nullptr);
         *p = VK_NULL_HANDLE;
@@ -648,6 +698,203 @@ void VulkanEngine::destroyImage(Image& img) {
     img = Image{};
 }
 
+bool VulkanEngine::npuShadersAvailable() const {
+    return npuPackPipe_ != VK_NULL_HANDLE && npuUnpackPipe_ != VK_NULL_HANDLE;
+}
+
+bool VulkanEngine::createNpuSharedBuffer(VkDeviceSize bytes, NpuSharedBuffer& out) {
+    out = NpuSharedBuffer{};
+#ifdef VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME
+    if (haveAhbExt_) {
+        AHardwareBuffer_Desc desc{};
+        desc.width = static_cast<uint32_t>(bytes);
+        desc.height = 1;
+        desc.layers = 1;
+        desc.format = AHARDWAREBUFFER_FORMAT_BLOB;
+        desc.usage = AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN |
+                     AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN |
+                     AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER;
+        AHardwareBuffer* ahb = nullptr;
+        if (AHardwareBuffer_allocate(&desc, &ahb) == 0 && ahb) {
+            auto getProps = reinterpret_cast<PFN_vkGetAndroidHardwareBufferPropertiesANDROID>(
+                vkGetDeviceProcAddr(device_, "vkGetAndroidHardwareBufferPropertiesANDROID"));
+            VkAndroidHardwareBufferPropertiesANDROID props{
+                VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID};
+            if (getProps && getProps(device_, ahb, &props) == VK_SUCCESS) {
+                VkExternalMemoryBufferCreateInfo extBuf{
+                    VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
+                extBuf.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
+                VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+                bi.pNext = &extBuf;
+                bi.size = bytes;
+                bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+                bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+                if (vkCreateBuffer(device_, &bi, nullptr, &out.vk.buffer) == VK_SUCCESS) {
+                    int32_t type = findMemoryType(props.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+                                                  VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+                    if (type < 0) type = findMemoryType(props.memoryTypeBits, 0, 0);
+                    if (type >= 0) {
+                        VkImportAndroidHardwareBufferInfoANDROID importInfo{
+                            VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID};
+                        importInfo.buffer = ahb;
+                        VkMemoryDedicatedAllocateInfo ded{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};
+                        ded.pNext = &importInfo;
+                        ded.buffer = out.vk.buffer;
+                        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+                        ai.pNext = &ded;
+                        ai.allocationSize = props.allocationSize;
+                        ai.memoryTypeIndex = static_cast<uint32_t>(type);
+                        if (vkAllocateMemory(device_, &ai, nullptr, &out.vk.memory) == VK_SUCCESS) {
+                            vkBindBufferMemory(device_, out.vk.buffer, out.vk.memory, 0);
+                            void* ptr = nullptr;
+                            if (AHardwareBuffer_lock(ahb,
+                                                     AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN |
+                                                         AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN,
+                                                     -1, nullptr, &ptr) == 0) {
+                                out.vk.mapped = ptr;
+                            }
+                            out.vk.size = bytes;
+                            out.vk.coherent = true;
+                            out.vk.memType = static_cast<uint32_t>(type);
+                            out.ahb = ahb;
+                            out.zeroCopy = true;
+                            return true;
+                        }
+                    }
+                    vkDestroyBuffer(device_, out.vk.buffer, nullptr);
+                    out.vk.buffer = VK_NULL_HANDLE;
+                }
+            }
+            AHardwareBuffer_release(ahb);
+        }
+        VK_LOGW("NPU shared buffer: AHardwareBuffer import failed, falling back to host-visible staging");
+    }
+#endif
+    if (!createBuffer(bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true, out.vk)) return false;
+    out.ahb = nullptr;
+    out.zeroCopy = false;
+    return true;
+}
+
+void VulkanEngine::destroyNpuSharedBuffer(NpuSharedBuffer& b) {
+    if (b.ahb) {
+        if (b.vk.mapped) AHardwareBuffer_unlock(b.ahb, nullptr);
+        if (b.vk.buffer) vkDestroyBuffer(device_, b.vk.buffer, nullptr);
+        if (b.vk.memory) vkFreeMemory(device_, b.vk.memory, nullptr);
+        AHardwareBuffer_release(b.ahb);
+        b = NpuSharedBuffer{};
+        return;
+    }
+    destroyBuffer(b.vk);
+    b = NpuSharedBuffer{};
+}
+
+bool VulkanEngine::ensureNpuBuffers(uint32_t quadW, uint32_t quadH, int channels) {
+    const size_t pixels = static_cast<size_t>(quadW) * quadH;
+    // Align up to even pixel pairs for 5-channel uint packing.
+    const VkDeviceSize needBytes = ((pixels + 1) / 2) * 2 * static_cast<size_t>(channels) * sizeof(uint16_t);
+    if (npuCleanImage_.image && npuInBuf_.vk.buffer && npuInBuf_.vk.size >= needBytes) return true;
+    drainAll();
+    destroyNpuBuffers();
+    if (!createNpuSharedBuffer(needBytes, npuInBuf_) ||
+        !createNpuSharedBuffer(needBytes, npuOutBuf_) ||
+        !createImage(quadW, quadH, VK_FORMAT_R16G16B16A16_SFLOAT,
+                     VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, npuCleanImage_)) {
+        VK_LOGE("Failed to allocate NPU shared buffers / image");
+        destroyNpuBuffers();
+        return false;
+    }
+    npuZeroCopy_ = npuInBuf_.zeroCopy && npuOutBuf_.zeroCopy;
+    VK_LOGI("NPU shared buffers: %ux%ux%d (%zu bytes), path=%s",
+            quadW, quadH, channels, static_cast<size_t>(needBytes),
+            npuZeroCopy_.load() ? "zero-copy AHardwareBuffer" : "host-visible staging fallback");
+
+    // Transition npuCleanImage_ to GENERAL.
+    VkCommandBuffer cb = slots_[0].cmd;
+    vkResetCommandBuffer(cb, 0);
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(cb, &bi);
+    VkImageMemoryBarrier bar = imageBarrier(npuCleanImage_.image, 0, VK_ACCESS_SHADER_WRITE_BIT,
+                                            VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+                         0, nullptr, 0, nullptr, 1, &bar);
+    vkEndCommandBuffer(cb);
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &cb;
+    flushSubmits();
+    {
+        std::lock_guard<std::mutex> q(queueMutex_);
+        vkQueueSubmit(queue_, 1, &si, VK_NULL_HANDLE);
+        vkQueueWaitIdle(queue_);
+    }
+    return true;
+}
+
+void VulkanEngine::destroyNpuBuffers() {
+    destroyNpuSharedBuffer(npuInBuf_);
+    destroyNpuSharedBuffer(npuOutBuf_);
+    destroyImage(npuCleanImage_);
+    npuZeroCopy_ = false;
+    npuInFlight_ = false;
+    npuReady_ = false;
+}
+
+void VulkanEngine::writeNpuDescriptors(Slot& s) {
+    VkDescriptorBufferInfo params{s.params.buffer, 0, VK_WHOLE_SIZE};
+    VkDescriptorBufferInfo npuIn{npuInBuf_.vk.buffer, 0, VK_WHOLE_SIZE};
+    VkDescriptorBufferInfo npuOut{npuOutBuf_.vk.buffer, 0, VK_WHOLE_SIZE};
+    VkDescriptorImageInfo quadStorage{VK_NULL_HANDLE, quadImage_.view, VK_IMAGE_LAYOUT_GENERAL};
+    VkDescriptorImageInfo npuCleanStorage{VK_NULL_HANDLE, npuCleanImage_.view, VK_IMAGE_LAYOUT_GENERAL};
+    VkDescriptorImageInfo motion{VK_NULL_HANDLE, motionImage_.view, VK_IMAGE_LAYOUT_GENERAL};
+    auto w = [](VkDescriptorSet set, uint32_t binding, VkDescriptorType type) {
+        VkWriteDescriptorSet x{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        x.dstSet = set;
+        x.dstBinding = binding;
+        x.descriptorCount = 1;
+        x.descriptorType = type;
+        return x;
+    };
+    VkWriteDescriptorSet packW[3] = {
+        w(npuPackSet_, 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER),
+        w(npuPackSet_, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+        w(npuPackSet_, 2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
+    };
+    packW[0].pBufferInfo = &params;
+    packW[1].pImageInfo = &quadStorage;
+    packW[2].pBufferInfo = &npuIn;
+    VkWriteDescriptorSet unpackW[4] = {
+        w(npuUnpackSet_, 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER),
+        w(npuUnpackSet_, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+        w(npuUnpackSet_, 2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
+        w(npuUnpackSet_, 3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+    };
+    unpackW[0].pBufferInfo = &params;
+    unpackW[1].pImageInfo = &quadStorage;
+    unpackW[2].pBufferInfo = &npuOut;
+    unpackW[3].pImageInfo = &npuCleanStorage;
+    vkUpdateDescriptorSets(device_, 3, packW, 0, nullptr);
+    vkUpdateDescriptorSets(device_, 4, unpackW, 0, nullptr);
+    for (int par = 0; par < 2; ++par) {
+        VkDescriptorImageInfo target{VK_NULL_HANDLE, pingPong(par).view, VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorImageInfo prev{VK_NULL_HANDLE, pingPong(par ^ 1).view, VK_IMAGE_LAYOUT_GENERAL};
+        VkWriteDescriptorSet cw[5] = {
+            w(npuCleanSets_[par], 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER),
+            w(npuCleanSets_[par], 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+            w(npuCleanSets_[par], 2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+            w(npuCleanSets_[par], 3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+            w(npuCleanSets_[par], 4, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+        };
+        cw[0].pBufferInfo = &params;
+        cw[1].pImageInfo = &npuCleanStorage;
+        cw[2].pImageInfo = &prev;
+        cw[3].pImageInfo = &target;
+        cw[4].pImageInfo = &motion;
+        vkUpdateDescriptorSets(device_, 5, cw, 0, nullptr);
+    }
+}
+
 void VulkanEngine::destroyResources() {
     for (auto& s : slots_) {
         destroyBuffer(s.raw);
@@ -665,6 +912,7 @@ void VulkanEngine::destroyResources() {
     destroyImage(motionImage_);
     destroyImage(vfImage_);
     destroyImage(greenImage_);
+    destroyNpuBuffers();
     historyValid_ = false;
     alignThrottled_ = false;
     nrThrottled_ = false;
@@ -1095,6 +1343,32 @@ bool VulkanEngine::processFrame(const FrameInput& in, int* encoderSlot) {
     auto tCopy = Clock::now();
 
     const int repeat = repeatPass_, exps = experiments_;
+    const int32_t npuCh = npuChannels_.load();
+    const bool wantNpu = (exps & kExpNpuNr) != 0 && npuShadersAvailable();
+    bool useNpuUnpack = false;
+    bool runNpuPack = false;
+    if (wantNpu) {
+        const uint32_t qw = static_cast<uint32_t>(g.rawW / 2), qh = static_cast<uint32_t>(g.rawH / 2);
+        if (ensureNpuBuffers(qw, qh, npuCh)) {
+            writeNpuDescriptors(s);
+            uint64_t doneId = 0;
+            double doneMs = 0.0;
+            if (npuRunner_.pollResult(&doneId, &doneMs)) {
+                npuInFlight_ = false;
+                npuReady_ = true;
+            } else if (npuInFlight_) {
+                npuRunner_.recordLateFrame();
+            }
+            useNpuUnpack = npuReady_;
+            runNpuPack = true;
+            if (useNpuUnpack) {
+                // Spatial NR comes from the NPU path; keep TNR and hot-pixel repair
+                // in clean.comp, with GPU chroma NR turned off.
+                params.noise[1] = 0.0f;
+                std::memcpy(s.params.mapped, &params, sizeof(params));
+            }
+        }
+    }
     // Experiments: pipeline variant.
     VkPipeline greenPipe = (exps & kExpHqExactShading) && greenExactPipe_ ? greenExactPipe_ : greenPipe_;
     constexpr uint32_t renderWgX = 16, renderWgY = 8; // render.comp workgroup
@@ -1200,10 +1474,30 @@ bool VulkanEngine::processFrame(const FrameInput& in, int* encoderSlot) {
                              1, &lowReady, 0, nullptr, 0, nullptr);
     }
 
+    if (runNpuPack) {
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, npuPackPipe_);
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, npuPackPipeLayout_, 0, 1, &npuPackSet_, 0, nullptr);
+        vkCmdPushConstants(cb, npuPackPipeLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(npuCh), &npuCh);
+        vkCmdDispatch(cb, (static_cast<uint32_t>(g.rawW / 2) + 15) / 16,
+                      (static_cast<uint32_t>(g.rawH / 2) + 7) / 8, 1);
+    }
+    if (useNpuUnpack) {
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, npuUnpackPipe_);
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, npuUnpackPipeLayout_, 0, 1, &npuUnpackSet_, 0, nullptr);
+        vkCmdPushConstants(cb, npuUnpackPipeLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(npuCh), &npuCh);
+        vkCmdDispatch(cb, (static_cast<uint32_t>(g.rawW / 2) + 15) / 16,
+                      (static_cast<uint32_t>(g.rawH / 2) + 7) / 8, 1);
+        VkImageMemoryBarrier npuReadyBar = imageBarrier(npuCleanImage_.image, VK_ACCESS_SHADER_WRITE_BIT,
+                                                        VK_ACCESS_SHADER_READ_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+                             0, nullptr, 0, nullptr, 1, &npuReadyBar);
+    }
+
     if (queryPool_) vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, queryPool_, q0 + 2);
     runPass(3, [&] {
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, cleanPipe_);
-        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, cleanPipeLayout_, 0, 1, &s.cleanSets[pingParity_], 0, nullptr);
+        VkDescriptorSet cset = useNpuUnpack ? npuCleanSets_[pingParity_] : s.cleanSets[pingParity_];
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, cleanPipeLayout_, 0, 1, &cset, 0, nullptr);
         vkCmdDispatch(cb, (static_cast<uint32_t>(g.rawW / 2) + cleanWgX - 1) / cleanWgX,
                       (static_cast<uint32_t>(g.rawH / 2) + cleanWgY - 1) / cleanWgY, 1);
     });
@@ -1265,6 +1559,14 @@ bool VulkanEngine::processFrame(const FrameInput& in, int* encoderSlot) {
         std::lock_guard<std::mutex> lk(encoderMutex_);
         s.encoderHold = true;
         *encoderSlot = idx;
+    }
+    if (runNpuPack && !npuInFlight_ && npuInBuf_.vk.mapped && npuOutBuf_.vk.mapped) {
+        // Kick off async NPU inference on the worker thread (never blocks camera/submit).
+        NpuBufferView inV{npuInBuf_.ahb, npuInBuf_.vk.mapped, static_cast<size_t>(npuInBuf_.vk.size)};
+        NpuBufferView outV{npuOutBuf_.ahb, npuOutBuf_.vk.mapped, static_cast<size_t>(npuOutBuf_.vk.size)};
+        if (npuRunner_.submit(++npuFrameId_, inV, outV, g.rawW / 2, g.rawH / 2, npuCh)) {
+            npuInFlight_ = true;
+        }
     }
     nextSlot_ = (nextSlot_ + 1) % kRingSize;
     pingParity_ ^= 1; // this frame's clean output is the next frame's history

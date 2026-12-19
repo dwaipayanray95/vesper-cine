@@ -18,6 +18,7 @@ add_library(vesper_engine SHARED
     audio_meter.cpp
     gyroflow.cpp
     imu_logger.cpp
+    npu_runner.cpp
 )
 
 target_include_directories(vesper_engine PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})

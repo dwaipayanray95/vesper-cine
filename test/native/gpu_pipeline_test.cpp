@@ -741,6 +741,15 @@ int main() {
             ok = runSeq(0, pass, other) && ok;
             repeatDiff = std::max(repeatDiff, maxDiff(cur, other));
         }
+        // Phase 1B: NPU NR experiment (identity stand-in: pack -> copy -> unpack).
+        ok = runSeq(VulkanEngine::kExpNpuNr, -1, other) && ok;
+        int npuDiff = maxDiff(cur, other);
+        std::printf("  NPU NR (kExpNpuNr, identity stand-in, shaders=%s): max diff vs normal = %d codes\n",
+                    gpu.npuShadersAvailable() ? "yes" : "pending-spv", npuDiff);
+        if (!gpu.npuShadersAvailable()) {
+            // Without compiled npu_pack/unpack SPIR-V headers the experiment is a no-op.
+            check(npuDiff == 0, "NPU NR no-op without SPIR-V leaves output byte-identical", npuDiff, 0);
+        }
         gpu.setExperiments(0);
         gpu.setRepeatPass(-1);
         check(ok, "benchmark experiments and pass-cost probe frames run", ok, 1);

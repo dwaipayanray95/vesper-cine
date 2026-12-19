@@ -20,3 +20,8 @@
 
 # DataStore (used by shared_preferences / Firebase) reads protobuf fields by name.
 -keep class * extends androidx.datastore.preferences.protobuf.GeneratedMessageLite { *; }
+
+# LiteRT / Google Tensor NPU runtime (Phase 1A): keep JNI classes and entry points
+# once -PenableLiteRtNpu=true is turned on for release builds.
+-keep class com.google.ai.edge.litert.** { *; }
+-dontwarn com.google.ai.edge.litert.**

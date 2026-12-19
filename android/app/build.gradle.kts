@@ -109,4 +109,13 @@ dependencies {
     implementation("com.google.firebase:firebase-crashlytics-ndk")
     // FileProvider (Send calibration, 0.29.0); Gradle picks the newest version already pulled in.
     implementation("androidx.core:core:1.12.0")
+
+    // TODO(npu-phase-1a): Enable once the owner has signed up for the Google Tensor SDK beta
+    // (https://developers.google.com/edge/litert/next/npu) and LiteRT >= 2.3.0 artifacts are
+    // available in Maven / configured repositories. Pass -PenableLiteRtNpu=true to Gradle.
+    val enableLiteRtNpu = (project.findProperty("enableLiteRtNpu") as? String)?.toBoolean() == true
+    if (enableLiteRtNpu) {
+        implementation("com.google.ai.edge.litert:litert:2.3.0")
+        implementation("com.google.ai.edge.litert:litert-npu-runtime-google-tensor:2.3.0")
+    }
 }

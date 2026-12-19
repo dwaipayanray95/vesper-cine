@@ -2009,6 +2009,47 @@ EXPORT void vesper_set_experiments(int32_t mask) {
     if (gGpu) gGpu->setExperiments(mask);
 }
 
+// NPU (Phase 1A/1B): informational chip name from Kotlin Build.SOC_MODEL / HARDWARE.
+EXPORT void vesper_npu_set_chip(const char* chip) {
+    if (gGpu && chip) gGpu->npuRunner().setChipName(chip);
+}
+
+EXPORT int32_t vesper_npu_info(char* out, int32_t maxLen) {
+    ensureInit();
+    std::string j = gGpu ? gGpu->npuRunner().infoJson(gGpu->npuZeroCopy())
+                         : "{\"chip\":\"unknown\",\"litertCompiled\":false,\"modelLoaded\":false,\"usingStandIn\":true,\"accelerator\":\"none\",\"zeroCopy\":false,\"lastLatencyMs\":0.0,\"completedFrames\":0,\"lateFrames\":0,\"probeRunning\":false}";
+    return writeString(j.c_str(), out, maxLen);
+}
+
+// Starts the 100x NPU Probe asynchronously on a dedicated thread.
+// Uses fixed quad shapes matching the app's crop mode:
+//   cropMode 0 (16:9): [1, 1128, 2000, 4]
+//   cropMode 1 (4:3):  [1, 1504, 2000, 4]
+// Returns 1 if started, 0 if already running or engine unavailable.
+EXPORT int32_t vesper_npu_probe_start(const char* modelPath, int32_t runs, int32_t cropMode) {
+    ensureInit();
+    if (!gGpu) return 0;
+    auto& npu = gGpu->npuRunner();
+    if (npu.probeRunning()) return 0;
+    const int width = 2000;
+    const int height = (cropMode == 1) ? 1504 : 1128;
+    const int channels = std::max(4, gGpu->npuChannels());
+    const size_t elems = static_cast<size_t>(width) * height * channels;
+    // Synthetic deterministic fp16 quad-like ramp (0x3400 ~= 0.25 in IEEE fp16)
+    // so the probe works identically whether or not streaming is active.
+    std::vector<uint16_t> input(elems, 0x3400u);
+    npu.startProbe(modelPath ? modelPath : "", std::move(input), width, height, channels, runs > 0 ? runs : 100);
+    return 1;
+}
+
+EXPORT int32_t vesper_npu_probe_result(char* out, int32_t maxLen) {
+    if (!gGpu) return writeString("{\"ok\":false,\"running\":false,\"error\":\"engine unavailable\"}", out, maxLen);
+    auto& npu = gGpu->npuRunner();
+    if (npu.probeRunning()) return writeString("{\"running\":true}", out, maxLen);
+    std::string j = npu.probeReport().toJson();
+    return writeString(j.c_str(), out, maxLen);
+}
+
 // GPU benchmark (developer tool): motion search every n-th frame, 0 = automatic.
 EXPORT void vesper_set_align_interval(int32_t n) {
     if (gGpu) gGpu->setAlignInterval(n);
@@ -2587,7 +2628,7 @@ EXPORT int32_t vesper_get_status(char* out, int32_t maxLen) {
                   "\"exposureNs\":%lld,\"iso\":%d,\"awbAuto\":%s,\"afState\":%d,\"focusDiopters\":%.3f,"
                   "\"face\":[%.4f,%.4f,%.4f,%.4f],\"gpuMs\":%.2f,\"alignThrottled\":%s,\"alignReduced\":%s,\"nrThrottled\":%s,\"hqAvailable\":%s,\"hqSupported\":%s,\"calibrationSaved\":\"%s\",\"profileActive\":%s,"
                   "\"focusPulling\":%s,\"exposureRamping\":%s,\"isoSweep\":%.3f,\"isoSweepResult\":\"%s\",\"isoSweepError\":\"%s\",\"focusLocked\":%s,\"gpuOverloaded\":%s,"
-                  "\"calSweep\":%.3f,\"calSweepResult\":\"%s\",\"calSweepError\":\"%s\",\"calSweepStage\":\"%s\"}",
+                  "\"calSweep\":%.3f,\"calSweepResult\":\"%s\",\"calSweepError\":\"%s\",\"calSweepStage\":\"%s\",\"npuLate\":%llu}",
                   gCamera && gCamera->isStreaming() ? "true" : "false", fps, rw, rh, ow, oh, drops, kelvin, tint,
                   r.recording ? "true" : "false", static_cast<long long>(r.durationUs / 1000),
                   static_cast<long long>(r.framesEncoded), static_cast<long long>(r.framesDropped), gHeat.status, gHeat.level, static_cast<double>(gHeat.headroom),
@@ -2598,7 +2639,8 @@ EXPORT int32_t vesper_get_status(char* out, int32_t maxLen) {
                   gGpu && gGpu->noiseReductionThrottled() ? "true" : "false", gGpu && gGpu->oversamplingAvailable() ? "true" : "false", gGpu && gGpu->oversamplingSupported() ? "true" : "false", jsonEscape(calSaved).c_str(),
                   profileActive ? "true" : "false", focusSearching ? "true" : "false", gExposureRamping ? "true" : "false", static_cast<double>(gSweepProgress.load()), jsonEscape(sweepResult).c_str(), jsonEscape(sweepError).c_str(), focusLocked ? "true" : "false", gGpu && gGpu->overloaded() ? "true" : "false",
                   static_cast<double>(gCalProgress.load()), jsonEscape(calResult).c_str(), jsonEscape(calError).c_str(),
-                  jsonEscape(calStage).c_str());
+                  jsonEscape(calStage).c_str(),
+                  static_cast<unsigned long long>(gGpu ? gGpu->npuLateFrames() : 0));
     return writeString(buf, out, maxLen);
 }
 
