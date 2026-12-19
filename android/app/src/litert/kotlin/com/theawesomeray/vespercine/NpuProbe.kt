@@ -96,7 +96,7 @@ object NpuProbe {
                 val s = System.nanoTime()
                 model.run(inputs, outputs)
                 wall.add((System.nanoTime() - s) / 1e6)
-                val nat = try { model.getLastNativeInferenceDurationNanoseconds() } catch (_: Throwable) { 0L }
+                val nat = try { model.lastNativeInferenceDurationNanoseconds } catch (_: Throwable) { 0L }
                 if (nat > 0) native.add(nat / 1e6)
             }
             // One end-to-end frame: write input, run, read output (what a frame costs without zero-copy).

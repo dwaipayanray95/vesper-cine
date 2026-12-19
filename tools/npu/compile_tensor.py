@@ -62,12 +62,15 @@ def compile_models(models: list[Path], socs: list[str], out_dir: Path, truncatio
             target = gt.Target(soc_model=soc_model)
             kwargs = {"google_tensor_truncation_type": truncation} if truncation else {}
             with tempfile.TemporaryDirectory() as tmp:
-                result = aot_lib.aot_compile(str(model), output_dir=tmp, target=[target], keep_going=False, **kwargs)
-                produced = sorted(Path(tmp).rglob("*.tflite"))
+                result = aot_lib.aot_compile(str(model), output_dir=tmp, target=[target], keep_going=True, **kwargs)
+                print(result.compilation_report())  # partition stats: how much of the model runs on the NPU
+                if result.failed_backends or not result.models_with_backend:
+                    raise SystemExit(f"{model.name} -> {soc}: compilation failed (see the report above).")
+                result.export(tmp, model_name=model.stem)
+                produced = sorted(Path(tmp).glob(f"{model.stem}*.tflite"))
                 if not produced:
-                    raise SystemExit(f"{model.name} -> {soc}: the compiler produced no model.\n{result}")
-                # The compiled model is the one tagged with the target; fall back to the only file.
-                pick = next((p for p in produced if soc.upper() in p.name.upper()), produced[0])
+                    raise SystemExit(f"{model.name} -> {soc}: the compiler produced no model file.")
+                pick = produced[0]
                 dest = out_dir / f"{model.stem}_tensor_{soc.lower()}.tflite"
                 shutil.copyfile(pick, dest)
                 written.append(dest)
