@@ -68,26 +68,45 @@ object NpuProbe {
         appLog.add(msg)
     }
 
-    /** Fills a float32 or int8 tensor buffer (the second test has 8-bit models). */
-    private fun fill(b: TensorBuffer, value: () -> Float) {
-        try {
-            val n = b.readFloat().size
-            b.writeFloat(FloatArray(n) { value() })
-        } catch (_: Throwable) {
-            try {
-                val n = b.readInt8().size
-                b.writeInt8(ByteArray(n) { (value() * 200f - 100f).toInt().toByte() })
-            } catch (_: Throwable) {
-            }
-        }
+    /**
+     * Two direct buffers shared by every run (input and output; the largest model needs 1504x2000x4
+     * float32 = 48 MB). The probe used to make 4-5 fresh 36 MB copies per model, and the camera keeps
+     * running meanwhile: Android killed the app for memory during the second test (0.33.1).
+     */
+    private var inBuf: java.nio.ByteBuffer? = null
+    private var crashed: Set<String> = emptySet()
+    private var outBuf: java.nio.ByteBuffer? = null
+
+    private fun shared(old: java.nio.ByteBuffer?, bytes: Int): java.nio.ByteBuffer {
+        val b = if (old != null && old.capacity() >= bytes) old
+        else java.nio.ByteBuffer.allocateDirect(bytes).order(java.nio.ByteOrder.nativeOrder())
+        b.clear()
+        b.limit(bytes)
+        return b
     }
 
-    /** Size of a tensor buffer in bytes (float32 or int8); reads it once. */
-    private fun byteSize(b: TensorBuffer): Int =
-        try { b.readFloat().size * 4 } catch (_: Throwable) { try { b.readInt8().size } catch (_: Throwable) { 0 } }
+    /** Bytes of one probe tensor: [1, H, 2000, 4], H from the model name, int8 if the name says so. */
+    private fun tensorBytes(modelName: String): Int {
+        val h = if (modelName.contains("4x3")) 1504 else 1128
+        return h * 2000 * 4 * (if (modelName.contains("_i8")) 1 else 4)
+    }
+
+    /** Crash breadcrumb: written before each model, deleted when the probe ends. Survives the app being killed. */
+    private fun stepFile(context: Context) = File(File(context.filesDir, "npu").apply { mkdirs() }, "probe_step.txt")
+    private fun crashedFile(context: Context): File {
+        val code = try { context.packageManager.getPackageInfo(context.packageName, 0).longVersionCode } catch (_: Throwable) { 0L }
+        return File(File(context.filesDir, "npu"), "probe_crashed_$code.txt") // a new app version tries again
+    }
 
     private fun runOne(context: Context, modelFile: File, accel: Accelerator, runs: Int): MutableMap<String, Any> {
         val label = accel.name
+        val step = "$label ${modelFile.name}"
+        if (crashed.contains(step)) {
+            log("NPU Probe [$label] ${modelFile.name}: skipped, it closed the app last time", warn = true)
+            return mutableMapOf("ok" to false, "accelerator" to label, "model" to modelFile.name,
+                "error" to "skipped: this model closed the app last time")
+        }
+        try { stepFile(context).writeText(step) } catch (_: Throwable) {}
         val t0 = System.nanoTime()
         var env: Environment? = null
         var model: CompiledModel? = null
@@ -106,19 +125,26 @@ object NpuProbe {
 
             val inputs = model.createInputBuffers()
             val outputs = model.createOutputBuffers()
+            val bytes = tensorBytes(modelFile.name)
             val inType = listOf("input", "args_0").firstNotNullOfOrNull { name ->
                 try { model.getInputTensorType(name, "serving_default").toString() } catch (_: Throwable) { null }
             } ?: "?"
             // Realistic, non-zero input (a camera frame is never all zeros).
             val rng = Random(7)
-            for (b in inputs) fill(b) { rng.nextFloat() }
+            val input = shared(inBuf, bytes).also { inBuf = it }
+            if (modelFile.name.contains("_i8")) {
+                while (input.hasRemaining()) input.put((rng.nextInt(200) - 100).toByte())
+            } else {
+                while (input.remaining() >= 4) input.putFloat(rng.nextFloat())
+            }
+            input.flip()
+            inputs[0].write(input)
             model.run(inputs, outputs) // warm-up
             // GPU (and possibly NPU) runs return before the work is done: reading the output waits for it.
             // So each timed run includes reading the output into a reused buffer; that read alone is timed
             // separately (readMs) so the compute time can be told apart from the copy.
-            val outBytes = byteSize(outputs[0])
-            val outBuf = if (outBytes > 0) java.nio.ByteBuffer.allocateDirect(outBytes).order(java.nio.ByteOrder.nativeOrder()) else null
-            fun syncRead() { if (outBuf != null) { outBuf.clear(); try { outputs[0].read(outBuf) } catch (_: Throwable) {} } }
+            val output = shared(outBuf, bytes).also { outBuf = it }
+            fun syncRead() { output.clear(); output.limit(bytes); outputs[0].read(output) }
             syncRead()
             // At most `runs` runs or ~4 s per accelerator (the CPU needs ~0.5 s per run of this model), at least 3.
             val n = max(1, runs)
@@ -138,9 +164,10 @@ object NpuProbe {
             val readMs = readTimes[1]
             // One end-to-end frame: write input, run, read output (what a frame costs without zero-copy).
             val e2eStart = System.nanoTime()
-            for (b in inputs) fill(b) { 0f }
+            input.rewind()
+            inputs[0].write(input)
             model.run(inputs, outputs)
-            for (b in outputs) byteSize(b) // reads the whole output into a new array
+            syncRead()
             val e2eMs = (System.nanoTime() - e2eStart) / 1e6
             inputs.forEach { try { it.close() } catch (_: Throwable) {} }
             outputs.forEach { try { it.close() } catch (_: Throwable) {} }
@@ -174,6 +201,7 @@ object NpuProbe {
         } finally {
             try { model?.close() } catch (_: Throwable) {}
             try { env?.close() } catch (_: Throwable) {}
+            try { stepFile(context).delete() } catch (_: Throwable) {} // this step finished (or failed cleanly)
         }
     }
 
@@ -188,6 +216,14 @@ object NpuProbe {
         Thread({
           appLog.clear()
           try {
+            val sf = stepFile(context)
+            if (sf.isFile) {
+                val step = sf.readText().trim()
+                log("NPU Probe: the app closed last time while running $step; that model is skipped from now on", warn = true)
+                try { crashedFile(context).appendText(step + "\n") } catch (_: Throwable) {}
+                sf.delete()
+            }
+            crashed = try { crashedFile(context).readLines().map { it.trim() }.filter { it.isNotEmpty() }.toSet() } catch (_: Throwable) { emptySet() }
             val soc = if (Build.VERSION.SDK_INT >= 31) Build.SOC_MODEL else Build.HARDWARE
             val crop = if (cropMode == 1) "4x3" else "16x9"
             val n = min(max(runs, 1), 100)
@@ -234,6 +270,9 @@ object NpuProbe {
                     else "ran on the NPU"
                 }
             }
+            try { stepFile(context).delete() } catch (_: Throwable) {}
+            inBuf = null
+            outBuf = null
             log("NPU Probe: chip $soc, dispatch library ${if (dispatchPresent) "present" else "missing"}, device supported $supported, NPU: $npuStatus")
             callback(mapOf(
                 "ok" to results.any { it["ok"] == true },

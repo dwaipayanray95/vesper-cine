@@ -7,6 +7,9 @@ class ChangelogEntry {
 }
 
 const changelog = <ChangelogEntry>[
+  ChangelogEntry('0.33.2', [
+    'Fix (developer builds): NPU Probe closed the app during the second test. It now uses far less memory, and if a model ever closes the app, the next run says which one and skips it',
+  ]),
   ChangelogEntry('0.33.1', [
     'Developer builds: the six AI-model shapes for the second NPU test are now in the app (compiled for the Pixel 10\'s AI chip); run Settings › Developer › NPU Probe',
   ]),
