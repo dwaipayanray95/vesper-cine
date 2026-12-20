@@ -7,6 +7,9 @@ class ChangelogEntry {
 }
 
 const changelog = <ChangelogEntry>[
+  ChangelogEntry('0.33.0', [
+    'Developer builds: NPU Probe can time six more AI-model shapes on the Pixel 10\'s AI chip (shrink-first, small U-Net, 8-bit) once they are compiled, to find a shape fast enough for AI noise reduction',
+  ]),
   ChangelogEntry('0.32.2', [
     'Developer builds: NPU Probe now includes the model compiled for the Pixel 10\'s AI chip, so the NPU line shows a real time',
     'NPU Probe: GPU and NPU times now wait for the result (the GPU looked impossibly fast before, 0.07 ms, because it only counted handing over the job)',

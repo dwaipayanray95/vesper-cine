@@ -28,6 +28,10 @@ Sign up for the Tensor SDK beta; keep the Play internal test track working; late
 - `tools/npu/compile_tensor.py` compiles; NPU Probe prints CPU / GPU / NPU lines (median, p95, with copies, init), runs GPU and NPU with CPU fallback disabled, and flags "PROBABLY CPU" when LiteRT reports the model is not fully accelerated or the NPU time is within 30 % of the CPU time.
 - minSdk 31 (Android 12+, owner's decision).
 
+### First NPU result (20 Dec 2026, v0.32.2, Pixel 10, 25 fps, camera running)
+Probe (3 conv, 16 ch, full 2000x1128x4, float32 I/O, fp16 compute): **fully on NPU, median 68.8 ms, of which 27.8 ms reading the float32 output** (≈ 41 ms compute), p95 74.6, init 91 ms. CPU 332 ms, LiteRT GPU 65.6 ms (the GPU is also running the camera). Worst case by design: full-resolution activations, float32 I/O, no copy-free path.
+**Second test (0.33.0):** `tools/npu/make_probe_variants.py` → base / s2d (pixel-unshuffle first) / small U-Net, float32 and int8 (host CPU XNNPACK, 4 threads: base 82/53 ms, s2d 58/19, unet 281/48). Compiled in Colab together with the first probe; NPU Probe times each on the NPU. Budget: the NPU runs in parallel with the GPU, so ~30 ms at 30 fps / ~35 ms at 25 fps is usable (the earlier 15 ms target assumed serial work).
+
 ### Phase 1B — GPU <-> NPU data path (paused until the probe gives a real NPU time)
 - Shared buffers: allocate our own `AHardwareBuffer`s (BLOB), import into Vulkan with `VK_ANDROID_external_memory_android_hardware_buffer` as storage buffers, hand the same AHBs to LiteRT tensor buffers (zero-copy). Fallback if import fails: host-visible staging copy (log which path is used).
 - New shaders: `npu_pack.comp` (quad image -> model input: variance-stabilised with the generalised Anscombe transform using the per-channel S/O so noise sigma ~= 1 everywhere, plus a 5th channel = noise level map if the model wants it; fp16) and `npu_unpack.comp` (model output -> inverse Anscombe -> the image the render pass reads; clipped highlights (alpha = 1) pass through untouched). Compile them in `compile_shaders.sh`.

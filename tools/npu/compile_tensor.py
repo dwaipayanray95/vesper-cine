@@ -65,11 +65,14 @@ def compile_models(models: list[Path], socs: list[str], out_dir: Path, truncatio
                 result = aot_lib.aot_compile(str(model), output_dir=tmp, target=[target], keep_going=True, **kwargs)
                 print(result.compilation_report())  # partition stats: how much of the model runs on the NPU
                 if result.failed_backends or not result.models_with_backend:
-                    raise SystemExit(f"{model.name} -> {soc}: compilation failed (see the report above).")
+                    # One shape the NPU can't take must not stop the others (that is a result too).
+                    print(f"FAILED: {model.name} -> {soc} (see the report above); continuing")
+                    continue
                 result.export(tmp, model_name=model.stem)
                 produced = sorted(Path(tmp).glob(f"{model.stem}*.tflite"))
                 if not produced:
-                    raise SystemExit(f"{model.name} -> {soc}: the compiler produced no model file.")
+                    print(f"FAILED: {model.name} -> {soc}: the compiler produced no model file; continuing")
+                    continue
                 pick = produced[0]
                 dest = out_dir / f"{model.stem}_tensor_{soc.lower()}.tflite"
                 shutil.copyfile(pick, dest)

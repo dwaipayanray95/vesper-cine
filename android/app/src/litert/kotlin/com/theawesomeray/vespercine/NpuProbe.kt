@@ -7,6 +7,7 @@ import com.google.ai.edge.litert.Accelerator
 import com.google.ai.edge.litert.BuiltinNpuAcceleratorProvider
 import com.google.ai.edge.litert.CompiledModel
 import com.google.ai.edge.litert.Environment
+import com.google.ai.edge.litert.TensorBuffer
 import java.io.File
 import java.util.Locale
 import kotlin.math.max
@@ -31,6 +32,9 @@ import kotlin.random.Random
 object NpuProbe {
     private const val TAG = "Vesper_NPU"
     private const val DISPATCH_LIB = "libLiteRtDispatch_GoogleTensor.so"
+
+    /** Second NPU test (tools/npu/make_probe_variants.py): base / shrink-first (s2d) / small U-Net, float32 and 8-bit. */
+    private val VARIANTS = listOf("base_f32", "base_i8", "s2d_f32", "s2d_i8", "unet_f32", "unet_i8")
 
     private fun percentile(sorted: List<Double>, p: Double): Double {
         if (sorted.isEmpty()) return 0.0
@@ -64,6 +68,24 @@ object NpuProbe {
         appLog.add(msg)
     }
 
+    /** Fills a float32 or int8 tensor buffer (the second test has 8-bit models). */
+    private fun fill(b: TensorBuffer, value: () -> Float) {
+        try {
+            val n = b.readFloat().size
+            b.writeFloat(FloatArray(n) { value() })
+        } catch (_: Throwable) {
+            try {
+                val n = b.readInt8().size
+                b.writeInt8(ByteArray(n) { (value() * 200f - 100f).toInt().toByte() })
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    /** Size of a tensor buffer in bytes (float32 or int8); reads it once. */
+    private fun byteSize(b: TensorBuffer): Int =
+        try { b.readFloat().size * 4 } catch (_: Throwable) { try { b.readInt8().size } catch (_: Throwable) { 0 } }
+
     private fun runOne(context: Context, modelFile: File, accel: Accelerator, runs: Int): MutableMap<String, Any> {
         val label = accel.name
         val t0 = System.nanoTime()
@@ -89,18 +111,12 @@ object NpuProbe {
             } ?: "?"
             // Realistic, non-zero input (a camera frame is never all zeros).
             val rng = Random(7)
-            for (b in inputs) {
-                try {
-                    val n = b.readFloat().size
-                    b.writeFloat(FloatArray(n) { rng.nextFloat() })
-                } catch (_: Throwable) {
-                }
-            }
+            for (b in inputs) fill(b) { rng.nextFloat() }
             model.run(inputs, outputs) // warm-up
             // GPU (and possibly NPU) runs return before the work is done: reading the output waits for it.
             // So each timed run includes reading the output into a reused buffer; that read alone is timed
             // separately (readMs) so the compute time can be told apart from the copy.
-            val outBytes = try { outputs[0].readFloat().size * 4 } catch (_: Throwable) { 0 }
+            val outBytes = byteSize(outputs[0])
             val outBuf = if (outBytes > 0) java.nio.ByteBuffer.allocateDirect(outBytes).order(java.nio.ByteOrder.nativeOrder()) else null
             fun syncRead() { if (outBuf != null) { outBuf.clear(); try { outputs[0].read(outBuf) } catch (_: Throwable) {} } }
             syncRead()
@@ -122,13 +138,9 @@ object NpuProbe {
             val readMs = readTimes[1]
             // One end-to-end frame: write input, run, read output (what a frame costs without zero-copy).
             val e2eStart = System.nanoTime()
-            for (b in inputs) {
-                try { b.writeFloat(FloatArray(b.readFloat().size)) } catch (_: Throwable) {}
-            }
+            for (b in inputs) fill(b) { 0f }
             model.run(inputs, outputs)
-            for (b in outputs) {
-                try { b.readFloat() } catch (_: Throwable) {}
-            }
+            for (b in outputs) byteSize(b) // reads the whole output into a new array
             val e2eMs = (System.nanoTime() - e2eStart) / 1e6
             inputs.forEach { try { it.close() } catch (_: Throwable) {} }
             outputs.forEach { try { it.close() } catch (_: Throwable) {} }
@@ -209,6 +221,14 @@ object NpuProbe {
                     val partlyCpu = npu["nonCpuFullyAccelerated"] == "false"
                     npu["probablyCpu"] = nearCpu || partlyCpu
                     results.add(npu)
+                    // Second test: the same work in other model shapes (16:9 only), each timed on the NPU.
+                    for (v in VARIANTS) {
+                        val f = assetToFile(context, "probe_16x9_${v}_tensor_g5.tflite") ?: continue
+                        val r = runOne(context, f, Accelerator.NPU, n)
+                        r["accelerator"] = "NPU $v"
+                        r["probablyCpu"] = r["nonCpuFullyAccelerated"] == "false"
+                        results.add(r)
+                    }
                     if (npu["ok"] != true) "failed: ${npu["error"]}"
                     else if (nearCpu || partlyCpu) "ran, but PROBABLY ON THE CPU (${if (partlyCpu) "LiteRT: not fully on the NPU" else "time close to the CPU"})"
                     else "ran on the NPU"

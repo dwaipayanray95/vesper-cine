@@ -35,7 +35,7 @@ share it: Google licenses it to you only.
 ## Step 3: run the probe
 
 1. Open Vesper Cine, wait for the picture.
-2. Settings › Developer › **NPU Probe**. An amber line on top says it is running; it takes about 30 seconds.
+2. Settings › Developer › **NPU Probe**. An amber line on top says it is running; it takes about a minute.
 3. You get one line each for CPU, GPU and NPU:
    - `median` = typical time for one frame, `p95` = a slow frame,
      `with copies` = including moving the picture in and out;

@@ -657,7 +657,7 @@ class _CameraScreenState extends State<CameraScreen> with SingleTickerProviderSt
     if (_benchmarking || _recording) return;
     setState(() {
       _benchmarking = true;
-      _benchStep = 'NPU PROBE: TIMING CPU, GPU AND NPU (UP TO ~30 S)…';
+      _benchStep = 'NPU PROBE: TIMING CPU, GPU AND NPU MODELS (ABOUT 1 MIN)…';
     });
     _engine.log('NPU Probe started', tag: 'Vesper_NPU');
     try {
@@ -667,7 +667,7 @@ class _CameraScreenState extends State<CameraScreen> with SingleTickerProviderSt
       if (soc.isNotEmpty) _engine.npuSetChip(soc);
       final kRes = await _engine
           .npuProbeKotlin(modelPath: '', runs: 100, cropMode: _cropMode)
-          .timeout(const Duration(minutes: 2), onTimeout: () => {'error': 'No answer from the probe after 2 minutes'});
+          .timeout(const Duration(minutes: 4), onTimeout: () => {'error': 'No answer from the probe after 4 minutes'});
       for (final l in (kRes?['log'] as List?) ?? const []) {
         _engine.log('$l', tag: 'Vesper_NPU');
       }

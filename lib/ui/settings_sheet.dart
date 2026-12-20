@@ -862,7 +862,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       ),
     _settingRow(
       'NPU Probe',
-      'Times a small AI model on the CPU, the GPU and the AI chip (NPU), about 30 s; the result also goes to the App log (tag Vesper_NPU)',
+      'Times small AI models on the CPU, the GPU and the AI chip (NPU), about 1 minute; the result also goes to the App log (tag Vesper_NPU)',
       _button('RUN', widget.onRunNpuProbe, icon: Icons.memory),
     ),
     if (onCaptureCalibration != null)
