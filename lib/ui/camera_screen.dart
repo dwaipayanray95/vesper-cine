@@ -655,13 +655,22 @@ class _CameraScreenState extends State<CameraScreen> with SingleTickerProviderSt
   // reporting init, median/p95 latency per accelerator, and NPU status.
   Future<void> _runNpuProbe() async {
     if (_benchmarking || _recording) return;
-    setState(() => _benchmarking = true);
+    setState(() {
+      _benchmarking = true;
+      _benchStep = 'NPU PROBE: TIMING CPU, GPU AND NPU (UP TO ~30 S)…';
+    });
+    _engine.log('NPU Probe started', tag: 'Vesper_NPU');
     try {
       final info = _deviceInfoMap ?? await _engine.deviceInfo();
       _deviceInfoMap = info;
       final soc = (info?['socModel'] as String?) ?? (info?['hardware'] as String?) ?? '';
       if (soc.isNotEmpty) _engine.npuSetChip(soc);
-      final kRes = await _engine.npuProbeKotlin(modelPath: '', runs: 100, cropMode: _cropMode);
+      final kRes = await _engine
+          .npuProbeKotlin(modelPath: '', runs: 100, cropMode: _cropMode)
+          .timeout(const Duration(minutes: 2), onTimeout: () => {'error': 'No answer from the probe after 2 minutes'});
+      for (final l in (kRes?['log'] as List?) ?? const []) {
+        _engine.log('$l', tag: 'Vesper_NPU');
+      }
       final lines = <String>[
         'Chip: ${soc.isEmpty ? 'unknown' : soc}',
         'LiteRT (Kotlin CompiledModel): ${kRes?['litertEnabled'] == true ? 'enabled' : 'disabled in this build'}',
@@ -695,7 +704,12 @@ class _CameraScreenState extends State<CameraScreen> with SingleTickerProviderSt
       _engine.log('NPU Probe result: ${lines.join(' | ')}', tag: 'Vesper_NPU');
       if (mounted) _showBenchResults('NPU Probe', lines);
     } finally {
-      if (mounted) setState(() => _benchmarking = false);
+      if (mounted) {
+        setState(() {
+          _benchmarking = false;
+          _benchStep = '';
+        });
+      }
     }
   }
 

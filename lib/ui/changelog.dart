@@ -7,6 +7,9 @@ class ChangelogEntry {
 }
 
 const changelog = <ChangelogEntry>[
+  ChangelogEntry('0.32.1', [
+    'Developer builds: NPU Probe shows that it is running, finishes in about 30 s (it took minutes before and looked like nothing happened) and writes every step to the App log',
+  ]),
   ChangelogEntry('0.32.0', [
     'Vesper Cine now needs Android 12 or newer',
     'Developer builds: NPU Probe times a small AI model on the CPU, the GPU and the Pixel 10\'s AI chip (NPU), and warns if the "NPU" result actually ran on the CPU. Your video is not changed',

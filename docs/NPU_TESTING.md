@@ -14,9 +14,11 @@ your Google account when you were accepted into the beta.
 1. Open `tools/npu/compile_tensor.ipynb` in Google Colab: on
    https://colab.research.google.com choose *File → Open notebook → GitHub*,
    paste `dwaipayanray95/vesper-cine` and pick `tools/npu/compile_tensor.ipynb`.
-2. *Runtime → Run all*. When asked, sign in with **the Google account that
-   received the Tensor SDK** and allow Drive access (it only reads the compiler
-   file).
+2. *Runtime → Run all*. When asked, sign in with **the Google account whose
+   Drive has the compiler file** (`litert_plugin_compiler.tar.gz`) and allow
+   Drive access (it only reads that file). If the beta went to another account,
+   download the file there and upload it to your own Drive (My Drive, not
+   shared with anyone); the notebook finds it by name.
 3. At the end your browser downloads `probe_16x9_tensor_g5.tflite` and
    `probe_4x3_tensor_g5.tflite` (small files). Send them to Claude in the chat.
    Claude adds them to the app.
@@ -33,7 +35,7 @@ share it: Google licenses it to you only.
 ## Step 3: run the probe
 
 1. Open Vesper Cine, wait for the picture.
-2. Settings › Developer › **NPU Probe**. It takes about 30 seconds.
+2. Settings › Developer › **NPU Probe**. An amber line on top says it is running; it takes about 30 seconds.
 3. You get one line each for CPU, GPU and NPU:
    - `median` = typical time for one frame, `p95` = a slow frame,
      `with copies` = including moving the picture in and out;

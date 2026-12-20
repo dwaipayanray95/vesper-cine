@@ -56,6 +56,14 @@ object NpuProbe {
         return if (out.isFile) out else null
     }
 
+    /** Lines for the in-app log (Settings › Developer › App log): Android's Log.i only reaches logcat. */
+    private val appLog = java.util.Collections.synchronizedList(mutableListOf<String>())
+
+    private fun log(msg: String, warn: Boolean = false) {
+        if (warn) Log.w(TAG, msg) else Log.i(TAG, msg)
+        appLog.add(msg)
+    }
+
     private fun runOne(context: Context, modelFile: File, accel: Accelerator, runs: Int): MutableMap<String, Any> {
         val label = accel.name
         val t0 = System.nanoTime()
@@ -89,10 +97,13 @@ object NpuProbe {
                 }
             }
             model.run(inputs, outputs) // warm-up
+            // At most `runs` runs or ~4 s per accelerator (the CPU needs ~0.5 s per run of this model), at least 3.
             val n = max(1, runs)
             val wall = ArrayList<Double>(n)
             val native = ArrayList<Double>(n)
+            val budgetEnd = System.nanoTime() + 4_000_000_000L
             for (i in 0 until n) {
+                if (i >= 3 && System.nanoTime() > budgetEnd) break
                 val s = System.nanoTime()
                 model.run(inputs, outputs)
                 wall.add((System.nanoTime() - s) / 1e6)
@@ -121,20 +132,20 @@ object NpuProbe {
                 "p95Ms" to percentile(wall, 0.95),
                 "nativeMedianMs" to percentile(native, 0.5),
                 "e2eMs" to e2eMs,
-                "runs" to n,
+                "runs" to wall.size,
                 "io" to inType,
                 "fullyAccelerated" to (fully?.toString() ?: "?"),
                 "nonCpuFullyAccelerated" to (nonCpu?.toString() ?: "?"),
                 "model" to modelFile.name,
                 "error" to "",
             )
-            Log.i(TAG, String.format(Locale.US,
+            log(String.format(Locale.US,
                 "NPU Probe [%s] %s: init %.1f ms, median %.2f ms, p95 %.2f ms, native %.2f ms, with copies %.2f ms, fully accelerated %s, non-CPU %s, io %s",
                 label, modelFile.name, initMs, res["medianMs"], res["p95Ms"], res["nativeMedianMs"], e2eMs,
                 res["fullyAccelerated"], res["nonCpuFullyAccelerated"], inType))
             res
         } catch (t: Throwable) {
-            Log.w(TAG, "NPU Probe [$label] ${modelFile.name} failed: ${t.javaClass.simpleName}: ${t.message}")
+            log("NPU Probe [$label] ${modelFile.name} failed: ${t.javaClass.simpleName}: ${t.message}", warn = true)
             mutableMapOf("ok" to false, "accelerator" to label, "model" to modelFile.name,
                 "error" to "${t.javaClass.simpleName}: ${t.message ?: ""}".trim())
         } finally {
@@ -152,6 +163,8 @@ object NpuProbe {
         callback: (Map<String, Any>) -> Unit,
     ) {
         Thread({
+          appLog.clear()
+          try {
             val soc = if (Build.VERSION.SDK_INT >= 31) Build.SOC_MODEL else Build.HARDWARE
             val crop = if (cropMode == 1) "4x3" else "16x9"
             val n = min(max(runs, 1), 100)
@@ -162,7 +175,7 @@ object NpuProbe {
             if (plain == null) {
                 callback(mapOf("ok" to false, "litertEnabled" to true, "chip" to soc, "model" to "",
                     "results" to results, "npuStatus" to "not run (no probe model in this build)",
-                    "error" to "No probe model found (assets/npu/probe_$crop.tflite)."))
+                    "error" to "No probe model found (assets/npu/probe_$crop.tflite).", "log" to appLog.toList()))
                 return@Thread
             }
             val cpu = runOne(context, plain, Accelerator.CPU, n)
@@ -190,7 +203,7 @@ object NpuProbe {
                     else "ran on the NPU"
                 }
             }
-            Log.i(TAG, "NPU Probe: chip $soc, dispatch library ${if (dispatchPresent) "present" else "missing"}, device supported $supported, NPU: $npuStatus")
+            log("NPU Probe: chip $soc, dispatch library ${if (dispatchPresent) "present" else "missing"}, device supported $supported, NPU: $npuStatus")
             callback(mapOf(
                 "ok" to results.any { it["ok"] == true },
                 "litertEnabled" to true,
@@ -199,7 +212,15 @@ object NpuProbe {
                 "results" to results,
                 "npuStatus" to npuStatus,
                 "error" to "",
+                "log" to appLog.toList(),
             ))
+          } catch (t: Throwable) {
+            // Never leave the app waiting: any failure (also a missing native library) still answers.
+            log("NPU Probe crashed: ${t.javaClass.simpleName}: ${t.message}", warn = true)
+            callback(mapOf("ok" to false, "litertEnabled" to true, "chip" to "", "model" to "",
+                "results" to emptyList<Map<String, Any>>(), "npuStatus" to "not run (probe error)",
+                "error" to "${t.javaClass.simpleName}: ${t.message ?: ""}", "log" to appLog.toList()))
+          }
         }, "VesperNpuProbe").start()
     }
 }

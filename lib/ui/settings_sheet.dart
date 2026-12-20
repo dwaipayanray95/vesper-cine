@@ -862,7 +862,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       ),
     _settingRow(
       'NPU Probe',
-      'Runs the probe .tflite model on CPU and GPU (Kotlin LiteRT CompiledModel) at the current crop shape and reports init + median/p95 latency (log tag Vesper_NPU)',
+      'Times a small AI model on the CPU, the GPU and the AI chip (NPU), about 30 s; the result also goes to the App log (tag Vesper_NPU)',
       _button('RUN', widget.onRunNpuProbe, icon: Icons.memory),
     ),
     if (onCaptureCalibration != null)
