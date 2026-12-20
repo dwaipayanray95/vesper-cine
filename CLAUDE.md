@@ -116,6 +116,7 @@ Release builds shrink code with R8 (Flutter turns it on; AGP 9 = full mode); pro
 - LiteRT **2.5.0** Kotlin API only (Maven AARs have no C/C++ headers). Profile builds pack `litert`, `litert-gpu` and `litert-npu-runtime-google-tensor` (`-PenableLiteRt` / `-PenableLiteRtNpu`, default = profile build) and extract native libs; release builds have none of it (`src/noLitert` stub).
 - Tensor NPU models must be compiled on a computer (`tools/npu/compile_tensor.py`, needs the owner's private Tensor SDK beta file via `GOOGLE_TENSOR_SDK_BETA`; never commit it) with the same LiteRT version as the app. Phone test guide: `docs/NPU_TESTING.md`.
 - **minSdk 31 (Android 12+) since 0.32.0** (owner's decision).
+- **NPU timings (Pixel 10, 20 Dec):** 8-bit plain 3x3 convs, 7.8 GMAC on the 2000x1128x4 quad = 29 ms incl. 7 ms output read (≈ 22 ms compute); float32 70 ms; U-Net / space_to_depth variants 68–103 ms (slower). Details and budget in docs/NPU_PLAN.md.
 
 ## Next up
 Owner's priorities (7 Oct): 1. public release (Play Store); 2. other phones: self-calibration in the app + per-model profiles that load automatically; 3. monetisation; 4. 4K/UHD and Gyroflow.
