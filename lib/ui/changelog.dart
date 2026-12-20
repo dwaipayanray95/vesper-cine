@@ -7,6 +7,9 @@ class ChangelogEntry {
 }
 
 const changelog = <ChangelogEntry>[
+  ChangelogEntry('0.33.1', [
+    'Developer builds: the six AI-model shapes for the second NPU test are now in the app (compiled for the Pixel 10\'s AI chip); run Settings › Developer › NPU Probe',
+  ]),
   ChangelogEntry('0.33.0', [
     'Developer builds: NPU Probe can time six more AI-model shapes on the Pixel 10\'s AI chip (shrink-first, small U-Net, 8-bit) once they are compiled, to find a shape fast enough for AI noise reduction',
   ]),
