@@ -7,6 +7,10 @@ class ChangelogEntry {
 }
 
 const changelog = <ChangelogEntry>[
+  ChangelogEntry('0.32.2', [
+    'Developer builds: NPU Probe now includes the model compiled for the Pixel 10\'s AI chip, so the NPU line shows a real time',
+    'NPU Probe: GPU and NPU times now wait for the result (the GPU looked impossibly fast before, 0.07 ms, because it only counted handing over the job)',
+  ]),
   ChangelogEntry('0.32.1', [
     'Developer builds: NPU Probe shows that it is running, finishes in about 30 s (it took minutes before and looked like nothing happened) and writes every step to the App log',
   ]),

@@ -97,6 +97,13 @@ object NpuProbe {
                 }
             }
             model.run(inputs, outputs) // warm-up
+            // GPU (and possibly NPU) runs return before the work is done: reading the output waits for it.
+            // So each timed run includes reading the output into a reused buffer; that read alone is timed
+            // separately (readMs) so the compute time can be told apart from the copy.
+            val outBytes = try { outputs[0].readFloat().size * 4 } catch (_: Throwable) { 0 }
+            val outBuf = if (outBytes > 0) java.nio.ByteBuffer.allocateDirect(outBytes).order(java.nio.ByteOrder.nativeOrder()) else null
+            fun syncRead() { if (outBuf != null) { outBuf.clear(); try { outputs[0].read(outBuf) } catch (_: Throwable) {} } }
+            syncRead()
             // At most `runs` runs or ~4 s per accelerator (the CPU needs ~0.5 s per run of this model), at least 3.
             val n = max(1, runs)
             val wall = ArrayList<Double>(n)
@@ -106,10 +113,13 @@ object NpuProbe {
                 if (i >= 3 && System.nanoTime() > budgetEnd) break
                 val s = System.nanoTime()
                 model.run(inputs, outputs)
+                syncRead()
                 wall.add((System.nanoTime() - s) / 1e6)
                 val nat = try { model.lastNativeInferenceDurationNanoseconds } catch (_: Throwable) { 0L }
                 if (nat > 0) native.add(nat / 1e6)
             }
+            val readTimes = (0 until 3).map { val r = System.nanoTime(); syncRead(); (System.nanoTime() - r) / 1e6 }.sorted()
+            val readMs = readTimes[1]
             // One end-to-end frame: write input, run, read output (what a frame costs without zero-copy).
             val e2eStart = System.nanoTime()
             for (b in inputs) {
@@ -132,6 +142,7 @@ object NpuProbe {
                 "p95Ms" to percentile(wall, 0.95),
                 "nativeMedianMs" to percentile(native, 0.5),
                 "e2eMs" to e2eMs,
+                "readMs" to readMs,
                 "runs" to wall.size,
                 "io" to inType,
                 "fullyAccelerated" to (fully?.toString() ?: "?"),
@@ -140,8 +151,8 @@ object NpuProbe {
                 "error" to "",
             )
             log(String.format(Locale.US,
-                "NPU Probe [%s] %s: init %.1f ms, median %.2f ms, p95 %.2f ms, native %.2f ms, with copies %.2f ms, fully accelerated %s, non-CPU %s, io %s",
-                label, modelFile.name, initMs, res["medianMs"], res["p95Ms"], res["nativeMedianMs"], e2eMs,
+                "NPU Probe [%s] %s: init %.1f ms, median %.2f ms (incl. output read %.2f ms), p95 %.2f ms, native %.2f ms, with copies %.2f ms, fully accelerated %s, non-CPU %s, io %s",
+                label, modelFile.name, initMs, res["medianMs"], readMs, res["p95Ms"], res["nativeMedianMs"], e2eMs,
                 res["fullyAccelerated"], res["nonCpuFullyAccelerated"], inType))
             res
         } catch (t: Throwable) {

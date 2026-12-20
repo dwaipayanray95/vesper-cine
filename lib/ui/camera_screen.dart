@@ -686,7 +686,7 @@ class _CameraScreenState extends State<CameraScreen> with SingleTickerProviderSt
                 : item['nonCpuFullyAccelerated'] == 'false'
                 ? 'NOT fully on $accel'
                 : '';
-            lines.add('$accel: median ${ms('medianMs')} ms, p95 ${ms('p95Ms')} ms, '
+            lines.add('$accel: median ${ms('medianMs')} ms (of which reading the result ${ms('readMs')} ms), p95 ${ms('p95Ms')} ms, '
                 'with copies ${ms('e2eMs')} ms, init ${ms('initMs', 0)} ms'
                 '${accelerated.isEmpty || accel == 'CPU' ? '' : ' ($accelerated)'}'
                 '${item['probablyCpu'] == true ? ' - PROBABLY CPU' : ''}');
