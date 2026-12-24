@@ -96,6 +96,25 @@ def main() -> None:
                 f"{bias_dn:.4f} DN (limit {abs_limit_dn:.2f} DN)"
             )
 
+    # 5. Denoiser data path (tools/npu/denoiser.py; numpy only, no TensorFlow).
+    import denoiser as dn
+
+    zt = np.random.default_rng(3).random((37, 41, 4)).astype(np.float32) * 100
+    naive = np.zeros_like(zt)
+    pad = np.pad(zt, ((2, 2), (2, 2), (0, 0)), mode="edge")
+    for yy in range(zt.shape[0]):
+        for xx in range(zt.shape[1]):
+            naive[yy, xx] = pad[yy:yy + 5, xx:xx + 5].mean(axis=(0, 1))
+    assert np.max(np.abs(dn.box_mean(zt) - naive)) < 1e-3, "box mean differs from the naive 5x5 mean"
+    mi = dn.model_input(zt)
+    assert mi.min() >= -dn.HP_MAX and mi.max() <= dn.HP_MAX, "model input not clipped to +-HP_MAX"
+    flat_img = dn.CleanImage("flat", np.full((300, 300, 4), 0.2, np.float16), 30.0, (2.0, 1.0, 1.6), 1)
+    smp = dn.Sampler([flat_img], profile, patch=64, rng=np.random.default_rng(4))
+    xs, ys = smp.sample(8)
+    assert xs.shape == (8, 64, 64, 4) and ys.shape == xs.shape
+    # Flat scene: the grain to predict is the added noise, sigma ~1 in the Anscombe domain.
+    assert 0.8 < float(np.std(ys)) < 1.25, f"training target grain std {np.std(ys):.3f}, expected ~1"
+
     print(
         f"all NPU tool tests passed (GAT round-trip max fp32={max_fp32:.2e}, "
         f"fp16={max_fp16:.4f}, dark bias max={max_bias_dn:.4f} DN / {max_bias_sigma:.4f} sigma; "
