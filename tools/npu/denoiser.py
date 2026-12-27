@@ -149,7 +149,29 @@ def load_clean_images(folder: str | Path, max_iso_native: float = 100.0, max_iso
     """Loads every DNG in the folder. Native resolution only for low-ISO photos;
     grainier ones are 2x2-averaged (half the grain) and used for high-ISO training only."""
     out = []
-    for p in sorted(Path(folder).glob("*.dng")):
+    folder = Path(folder)
+    paths = sorted(p for p in folder.iterdir() if p.suffix.lower() == ".dng")
+    # .zip files (e.g. a phone's "share as zip") are unpacked next to a temporary copy; only .dng inside are used.
+    zips = sorted(p for p in folder.iterdir() if p.suffix.lower() == ".zip")
+    if zips:
+        import tempfile
+        import zipfile
+        tmp = Path(tempfile.mkdtemp(prefix="vesper_dng_"))
+        for z in zips:
+            with zipfile.ZipFile(z) as zf:
+                for member in zf.namelist():
+                    name = Path(member).name
+                    if name.lower().endswith(".dng") and not name.startswith("."):
+                        target = tmp / name
+                        with zf.open(member) as src, open(target, "wb") as dst:
+                            dst.write(src.read())
+                        paths.append(target)
+            log(f"{z.name}: unpacked {sum(1 for _ in tmp.iterdir())} DNG files so far")
+    seen = set()
+    for p in paths:
+        if p.name in seen:  # the same photo as a loose file and inside a zip
+            continue
+        seen.add(p.name)
         try:
             quad, iso, wb = dng_to_quad(p)
         except Exception as e:  # unreadable file: report and continue

@@ -25,7 +25,7 @@ finished noise reducer (a few KB of numbers, no pictures inside).
 
 Copy the `.dng` files (phone: DCIM/Camera, ~15–25 MB each) into a folder named
 **`Vesper training`** in My Drive (the same account that has the Tensor SDK file).
-Don't share the folder.
+Don't share the folder. Zip files of DNGs work too (the notebook unpacks them); the same photo twice is used once.
 
 ## 3. Train (Google Colab, ~30–40 minutes)
 
