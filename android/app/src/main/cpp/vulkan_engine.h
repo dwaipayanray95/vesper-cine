@@ -119,6 +119,9 @@ public:
     struct AiStats { bool active = false; uint64_t used = 0, late = 0, done = 0; double lastMs = 0; };
     AiStats aiStats() const;
     void aiStopWorker(); // aiNextJob returns -1 from now on (engine shutting down)
+    // Tests: waits until every submitted frame is done (a slow software GPU would
+    // otherwise trip the 250 ms "GPU still busy" drop between back-to-back frames).
+    void waitGpuIdle();
 
     // Camera frame interval; used to keep optional GPU passes within budget.
     void setFrameBudgetMs(double ms);

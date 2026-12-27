@@ -2015,6 +2015,14 @@ struct AiPush {
 static_assert(sizeof(AiPush) == 48, "AiPush must match ai_common.glsl");
 } // namespace
 
+void VulkanEngine::waitGpuIdle() {
+    std::lock_guard<std::mutex> lock(frameMutex_);
+    if (!device_) return;
+    flushSubmits();
+    std::lock_guard<std::mutex> q(queueMutex_);
+    vkQueueWaitIdle(queue_);
+}
+
 bool VulkanEngine::aiModelFits(const Geometry& g) const {
     std::lock_guard<std::mutex> lk(aiMutex_);
     return aiModel_.width == g.rawW / 2 && aiModel_.height == g.rawH / 2 && aiPackPipe_ && aiApplyPipe_;

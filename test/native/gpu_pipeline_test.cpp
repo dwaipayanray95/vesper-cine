@@ -179,6 +179,7 @@ static bool aiStep(VulkanEngine& gpu, const std::vector<uint8_t>& raw, const Fra
     int slot = -1;
     if (out) out->clear();
     if (!gpu.processFrame(in, encode ? &slot : nullptr, renderedTs)) { std::puts("aiStep: processFrame failed"); return false; }
+    gpu.waitGpuIdle(); // lavapipe on a CI runner: keep the next call from dropping (250 ms limit)
     if (slot < 0) return true;
     size_t size = 0;
     const uint8_t* data = nullptr;
