@@ -55,6 +55,15 @@ def box_mean(z: np.ndarray, k: int = BOX) -> np.ndarray:
     return (s / (k * k)).astype(np.float32)
 
 
+def channel_ab(s: float, o: float, wb: tuple, shade: float = 1.0) -> tuple[np.ndarray, np.ndarray]:
+    """Per-channel (a, b) of Var(x) = a*x + b for the engine quad (R, G, B, unused):
+    gain g = white balance x lens shading; the quad's G is the mean of two photosites (half the variance).
+    Matches clean.comp channelVar() and ai_pack.comp."""
+    gains = np.array([wb[0], 1.0, wb[2], 1.0], np.float32) * shade
+    half = np.array([1.0, 0.5, 1.0, 1.0], np.float32)
+    return (s * gains * half).astype(np.float32), np.maximum(o * gains ** 2 * half, 1e-7).astype(np.float32)
+
+
 def model_input(z: np.ndarray) -> np.ndarray:
     """What the network sees: the Anscombe-domain picture minus its local mean, clipped."""
     return np.clip(z - box_mean(z), -HP_MAX, HP_MAX).astype(np.float32)
@@ -140,7 +149,10 @@ def dng_to_quad(path: str | Path) -> tuple[np.ndarray, float, tuple]:
     gr = next(p for p in greens if p[0] == r_pos[0])  # green on the red row
     gb = next(p for p in greens if p != gr)
     wb = wb / wb[1]
-    quad = np.stack([planes[r_pos][1] * wb[0], planes[gr][1], planes[gb][1], planes[b_pos][1] * wb[2]], axis=-1)
+    # The engine's quad (unpack.comp): R, mean(Gr, Gb), B (white-balanced); the 4th channel is unused (0)
+    # so the model keeps the 4-channel shape measured on the NPU.
+    g = 0.5 * (planes[gr][1] + planes[gb][1])
+    quad = np.stack([planes[r_pos][1] * wb[0], g, planes[b_pos][1] * wb[2], np.zeros_like(g)], axis=-1)
     return np.clip(quad, 0.0, None), iso, (float(wb[0]), 1.0, float(wb[2]))
 
 
@@ -222,12 +234,12 @@ class Sampler:
             clean = np.clip(clean * k, 0.0, 1.0)
             s, o = noise_params_at_iso(self.profile, iso)
             shade = float(self.rng.uniform(1.0, 2.0))  # lens-shading gain (corners amplify noise)
-            gains = np.array([im.wb[0], 1.0, 1.0, im.wb[2]], np.float32)
-            a = s * gains * shade
-            b = np.maximum(o * (gains * shade) ** 2, 1e-7)
+            a, b = channel_ab(s, o, im.wb, shade)
             noisy = clean + self.rng.standard_normal(clean.shape).astype(np.float32) * np.sqrt(np.maximum(a * clean + b, 1e-12))
             z_noisy = np.clip(gat_forward(np.clip(noisy, 0, None), a, b), 0, Z_MAX)
             z_clean = gat_forward(clean, a, b)
+            z_noisy[..., 3] = 0.0  # unused channel: always 0 in, 0 out
+            z_clean[..., 3] = 0.0
             xs[i] = model_input(z_noisy)
             ys[i] = z_noisy - z_clean  # the grain the network must predict
         return xs, ys
@@ -349,9 +361,9 @@ def evaluate(images: list, profile: dict, grain_fn, isos=(120, 960, 3800), crop:
             h, w, _ = im.quad.shape
             y0, x0 = (h - crop) // 2, (w - crop) // 2
             clean = np.clip(im.quad[y0:y0 + crop, x0:x0 + crop].astype(np.float32) * 0.25, 0, 1)  # a dim scene
-            gains = np.array([im.wb[0], 1, 1, im.wb[2]], np.float32)
-            a, b = s * gains, np.maximum(o * gains ** 2, 1e-7)
+            a, b = channel_ab(s, o, im.wb)
             noisy = np.clip(clean + rng.standard_normal(clean.shape).astype(np.float32) * np.sqrt(a * clean + b), 0, None)
+            noisy[..., 3] = 0.0
             z = np.clip(gat_forward(noisy, a, b), 0, Z_MAX)
             den = gat_inverse(z - grain_fn(z), a, b)
             psnr = lambda x: 10 * math.log10(float(clean.max()) ** 2 / max(float(np.mean((x - clean) ** 2)), 1e-12))
@@ -379,14 +391,14 @@ def comparison_image(images: list, profile: dict, grain_fn, path: str | Path, is
         h, w, _ = im.quad.shape
         y0, x0 = (h - crop) // 3, (w - crop) // 3
         clean = np.clip(im.quad[y0:y0 + crop, x0:x0 + crop].astype(np.float32) * dim, 0, 1)
-        gains = np.array([im.wb[0], 1, 1, im.wb[2]], np.float32)
-        a, b = s * gains, np.maximum(o * gains ** 2, 1e-7)
+        a, b = channel_ab(s, o, im.wb)
         noisy = np.clip(clean + rng.standard_normal(clean.shape).astype(np.float32) * np.sqrt(a * clean + b), 0, None)
+        noisy[..., 3] = 0.0
         z = np.clip(gat_forward(noisy, a, b), 0, Z_MAX)
         den = gat_inverse(z - grain_fn(z), a, b)
 
         def show(q):
-            rgb = np.stack([q[..., 0], (q[..., 1] + q[..., 2]) / 2, q[..., 3]], -1) / (dim * 1.2)
+            rgb = q[..., :3] / (dim * 1.2)
             return (np.clip(rgb, 0, 1) ** (1 / 2.4) * 255).astype(np.uint8)
 
         rows.append(np.concatenate([show(clean), show(noisy), show(den)], axis=1))
