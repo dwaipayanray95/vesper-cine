@@ -1,0 +1,30 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// AI noise reduction, step 1 (0.34.0): quad image -> the model's 8-bit input.
+// Per texel and channel: z = Anscombe(x), input = clamp(z - 5x5 mean(z), +-hpMax),
+// quantised with the model's input scale / zero point; NHWC int8 [1, H, W, 4],
+// one uint per texel (R, G, B, 0). Clipped highlights get 0 detail.
+layout(local_size_x = 16, local_size_y = 8) in;
+
+#include "frame_params.glsl"
+
+layout(set = 0, binding = 1, rgba16f) uniform readonly image2D quadIn;
+layout(std430, set = 0, binding = 2) writeonly buffer AiIn { uint words[]; } aiIn;
+
+#include "ai_common.glsl"
+
+uint q8(float v) {
+    int q = int(clamp(round(v / A.quant.x + A.quant.y), -128.0, 127.0));
+    return uint(q) & 255u;
+}
+
+void main() {
+    ivec2 size = P.quadInfo.xy;
+    aiLoadTile(size);
+    ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+    if (q.x >= size.x || q.y >= size.y) return;
+    ivec2 local = ivec2(gl_LocalInvocationID.xy);
+    vec3 hp = clamp(sZ[local.y + kAiApron][local.x + kAiApron] - aiBoxMean(local), vec3(-A.model.y), vec3(A.model.y));
+    if (imageLoad(quadIn, q).a > 0.5) hp = vec3(0.0);
+    aiIn.words[q.y * size.x + q.x] = q8(hp.r) | (q8(hp.g) << 8) | (q8(hp.b) << 16) | (q8(0.0) << 24);
+}

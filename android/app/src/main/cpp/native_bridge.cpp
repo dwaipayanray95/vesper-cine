@@ -132,7 +132,8 @@ std::string gCalibrationSaved;    // last written base path (reported in status)
 // (S) per ISO, and the static hot-pixel map in pre-correction array coordinates.
 struct SensorProfile {
     std::vector<float> isos, noiseFactors;          // O
-    std::vector<float> shotIsos, shotFactors;       // S
+    std::vector<float> shotIsos, shotFactors;       // S (only with NR Character SMOOTH)
+    std::vector<float> aiShotIsos, aiShotFactors;   // S, always: the AI noise reducer needs the true noise
     std::vector<int32_t> defects;   // x, y pairs
     int version = 0;
 };
@@ -144,6 +145,14 @@ struct NoiseFactors { float s = 1.0f, o = 1.0f; };
 NoiseFactors sensorNoiseFactorLocked(int iso) {
     const SensorProfile& p = gSensorProfile;
     return {static_cast<float>(noiseFactorAt(p.shotIsos, p.shotFactors, iso)),
+            static_cast<float>(noiseFactorAt(p.isos, p.noiseFactors, iso))};
+}
+
+// AI noise reduction (0.34.0): the measured noise whatever NR Character is set
+// (the model was trained on the calibrated S and O).
+NoiseFactors aiNoiseFactorLocked(int iso) {
+    const SensorProfile& p = gSensorProfile;
+    return {static_cast<float>(noiseFactorAt(p.aiShotIsos, p.aiShotFactors, iso)),
             static_cast<float>(noiseFactorAt(p.isos, p.noiseFactors, iso))};
 }
 
@@ -1293,8 +1302,8 @@ std::atomic<bool> gProcessingPaused{false};
 // Gyroflow (0.28.0): called once per take with the first recorded frame. Builds
 // the GCSV header fields and the lens profile from this frame's geometry; the
 // IMU thread does the file writing.
-void gyroflowFirstFrame(const RawFrame& f, const SensorInfo& info, const Settings& s, const FrameParams& p, int outW,
-                        int outH, int rot) {
+void gyroflowFirstFrame(const RawFrame& f, int64_t firstTimestampNs, const SensorInfo& info, const Settings& s,
+                        const FrameParams& p, int outW, int outH, int rot) {
     const CaptureMetadata& m = *f.meta;
     GcsvHeader h;
     h.vendor = "Vesper Cine " + gGyroTake.appVersion + " / " + gGyroTake.brand + " " + gGyroTake.model;
@@ -1342,7 +1351,7 @@ void gyroflowFirstFrame(const RawFrame& f, const SensorInfo& info, const Setting
     } else {
         LOGW("Gyroflow: this camera reports no lens calibration, no lens profile written");
     }
-    gImu.setFirstFrame(f.timestampNs, h, lensPath, lensJson);
+    gImu.setFirstFrame(firstTimestampNs, h, lensPath, lensJson);
 }
 
 void onFrame(const RawFrame& f) {
@@ -1405,7 +1414,7 @@ void onFrame(const RawFrame& f) {
     if ((frameIndex & 3) == 3 && gScopesEnabled) computeScopes(f);
 
     Settings s;
-    NoiseFactors noiseFactor;
+    NoiseFactors noiseFactor, aiNoiseFactor;
     // Static hot-pixel map in this readout's raw coordinates (camera thread only).
     static std::vector<int32_t> defectsRaw;
     static int defectsVersion = -1, defectsW = 0, defectsH = 0;
@@ -1415,6 +1424,7 @@ void onFrame(const RawFrame& f) {
         gRawW = f.width;
         gRawH = f.height;
         noiseFactor = sensorNoiseFactorLocked(meta.iso);
+        aiNoiseFactor = aiNoiseFactorLocked(meta.iso);
         if (defectsVersion != gSensorProfile.version || defectsW != f.width || defectsH != f.height) {
             defectsVersion = gSensorProfile.version;
             defectsW = f.width;
@@ -1579,12 +1589,16 @@ void onFrame(const RawFrame& f) {
     const bool recording = gRecorder && gRecorder->isRecording();
     int slot = -1;
     gGpu->setFrameBudgetMs(frameNs * 1e-6);
-    bool ok = gGpu->processFrame(in, recording ? &slot : nullptr);
+    in.timestampNs = f.timestampNs;
+    engineNoise(meta, aiNoiseFactor, in.aiNoiseS, in.aiNoiseO);
+    // With AI noise reduction the frame rendered now is one from two frames ago: its own timestamp.
+    int64_t renderedTs = 0;
+    bool ok = gGpu->processFrame(in, recording ? &slot : nullptr, &renderedTs);
     if (ok && recording && slot >= 0) {
         // The first frame the recorder ACCEPTS is its PTS 0 (firstVideoNs_): t = 0 of the motion log.
-        if (gRecorder->submitVideoFrame(slot, f.timestampNs) && gImu.waitingForFirstFrame()) {
+        if (gRecorder->submitVideoFrame(slot, renderedTs) && gImu.waitingForFirstFrame()) {
             try {
-                gyroflowFirstFrame(f, info, s, p, outW, outH, rot);
+                gyroflowFirstFrame(f, renderedTs, info, s, p, outW, outH, rot);
             } catch (...) {
                 LOGW("Gyroflow: could not prepare the motion header, no motion file");
                 gImu.requestStop();
@@ -2336,6 +2350,15 @@ EXPORT void vesper_set_sensor_profile(int32_t nIso, const float* isos, const flo
 
 // Shot-noise (S) correction of the same profile: measured / HAL S at `n` ISOs
 // (from White sweeps, tools/calibration/sensor.py). n = 0 clears.
+// AI noise reduction (0.34.0): the shot-noise table, sent whatever NR Character is set.
+EXPORT void vesper_set_ai_shot_noise_profile(int32_t n, const float* isos, const float* factors) {
+    std::lock_guard<std::mutex> lk(gStateMutex);
+    SensorProfile& p = gSensorProfile;
+    p.aiShotIsos.assign(isos, isos + std::max(n, 0));
+    p.aiShotFactors.assign(factors, factors + std::max(n, 0));
+    for (float& f : p.aiShotFactors) f = std::clamp(f, 0.25f, 8.0f);
+}
+
 EXPORT void vesper_set_shot_noise_profile(int32_t n, const float* isos, const float* factors) {
     std::lock_guard<std::mutex> lk(gStateMutex);
     SensorProfile& p = gSensorProfile;
@@ -2620,6 +2643,7 @@ EXPORT int32_t vesper_get_status(char* out, int32_t maxLen) {
         calError = gCal.error;
         calStage = gCal.stage;
     }
+    const VulkanEngine::AiStats ai = gGpu ? gGpu->aiStats() : VulkanEngine::AiStats{};
     char buf[4096];
     std::snprintf(buf, sizeof(buf),
                   "{\"streaming\":%s,\"fps\":%.2f,\"raw\":[%d,%d],\"output\":[%d,%d],\"cameraDrops\":%lld,"
@@ -2628,7 +2652,8 @@ EXPORT int32_t vesper_get_status(char* out, int32_t maxLen) {
                   "\"exposureNs\":%lld,\"iso\":%d,\"awbAuto\":%s,\"afState\":%d,\"focusDiopters\":%.3f,"
                   "\"face\":[%.4f,%.4f,%.4f,%.4f],\"gpuMs\":%.2f,\"alignThrottled\":%s,\"alignReduced\":%s,\"nrThrottled\":%s,\"hqAvailable\":%s,\"hqSupported\":%s,\"calibrationSaved\":\"%s\",\"profileActive\":%s,"
                   "\"focusPulling\":%s,\"exposureRamping\":%s,\"isoSweep\":%.3f,\"isoSweepResult\":\"%s\",\"isoSweepError\":\"%s\",\"focusLocked\":%s,\"gpuOverloaded\":%s,"
-                  "\"calSweep\":%.3f,\"calSweepResult\":\"%s\",\"calSweepError\":\"%s\",\"calSweepStage\":\"%s\",\"npuLate\":%llu}",
+                  "\"calSweep\":%.3f,\"calSweepResult\":\"%s\",\"calSweepError\":\"%s\",\"calSweepStage\":\"%s\",\"npuLate\":%llu,"
+                  "\"aiNr\":{\"active\":%s,\"used\":%llu,\"late\":%llu,\"ms\":%.1f}}",
                   gCamera && gCamera->isStreaming() ? "true" : "false", fps, rw, rh, ow, oh, drops, kelvin, tint,
                   r.recording ? "true" : "false", static_cast<long long>(r.durationUs / 1000),
                   static_cast<long long>(r.framesEncoded), static_cast<long long>(r.framesDropped), gHeat.status, gHeat.level, static_cast<double>(gHeat.headroom),
@@ -2640,7 +2665,9 @@ EXPORT int32_t vesper_get_status(char* out, int32_t maxLen) {
                   profileActive ? "true" : "false", focusSearching ? "true" : "false", gExposureRamping ? "true" : "false", static_cast<double>(gSweepProgress.load()), jsonEscape(sweepResult).c_str(), jsonEscape(sweepError).c_str(), focusLocked ? "true" : "false", gGpu && gGpu->overloaded() ? "true" : "false",
                   static_cast<double>(gCalProgress.load()), jsonEscape(calResult).c_str(), jsonEscape(calError).c_str(),
                   jsonEscape(calStage).c_str(),
-                  static_cast<unsigned long long>(gGpu ? gGpu->npuLateFrames() : 0));
+                  static_cast<unsigned long long>(gGpu ? gGpu->npuLateFrames() : 0),
+                  ai.active ? "true" : "false", static_cast<unsigned long long>(ai.used), static_cast<unsigned long long>(ai.late),
+                  ai.lastMs);
     return writeString(buf, out, maxLen);
 }
 
@@ -2664,6 +2691,64 @@ EXPORT void vesper_close() {
 // Display rotation in degrees (90 or 270: the two landscape orientations).
 JNIEXPORT void JNICALL Java_com_theawesomeray_vespercine_MainActivity_nativeSetDisplayRotation(JNIEnv*, jobject, jint degrees) {
     if (degrees == 90 || degrees == 270) gDisplayRotation = degrees;
+}
+
+// ---- AI noise reduction worker (0.34.0, AiNr.kt: LiteRT on the NPU) ----
+// Quad (model input) size of the current camera stream: w << 32 | h, 0 before the first frame.
+JNIEXPORT jlong JNICALL Java_com_theawesomeray_vespercine_AiNr_nativeQuadSize(JNIEnv*, jobject) {
+    std::lock_guard<std::mutex> lk(gStateMutex);
+    if (gRawW <= 0 || gRawH <= 0) return 0;
+    return (static_cast<jlong>(gRawW / 2) << 32) | static_cast<jlong>(gRawH / 2);
+}
+
+JNIEXPORT void JNICALL Java_com_theawesomeray_vespercine_AiNr_nativeConfigure(
+    JNIEnv*, jobject, jfloat strength, jint width, jint height, jfloat inScale, jfloat inZeroPoint, jfloat outScale,
+    jfloat outZeroPoint, jfloat grainScale, jfloat hpMax, jfloat zMax, jboolean ready) {
+    if (!gGpu) return;
+    VulkanEngine::AiNrModel m;
+    m.width = width;
+    m.height = height;
+    m.inScale = inScale;
+    m.inZeroPoint = inZeroPoint;
+    m.outScale = outScale;
+    m.outZeroPoint = outZeroPoint;
+    m.grainScale = grainScale;
+    m.hpMax = hpMax;
+    m.zMax = zMax;
+    gGpu->setAiNr(strength, m, ready == JNI_TRUE);
+}
+
+// Next frame whose model input is ready, or -1. ids[0] = frame id, ids[1] = buffer generation.
+JNIEXPORT jint JNICALL Java_com_theawesomeray_vespercine_AiNr_nativeNextJob(JNIEnv* env, jobject, jint timeoutMs, jlongArray ids) {
+    if (!gGpu) return -1;
+    uint64_t frameId = 0, generation = 0;
+    int slot = gGpu->aiNextJob(timeoutMs, &frameId, &generation);
+    if (slot >= 0 && ids && env->GetArrayLength(ids) >= 2) {
+        jlong v[2] = {static_cast<jlong>(frameId), static_cast<jlong>(generation)};
+        env->SetLongArrayRegion(ids, 0, 2, v);
+    }
+    return slot;
+}
+
+// Model input (which 0) / output (1) of a slot as a direct buffer over GPU memory;
+// valid until the generation changes.
+JNIEXPORT jobject JNICALL Java_com_theawesomeray_vespercine_AiNr_nativeBuffer(JNIEnv* env, jobject, jint slot, jint which) {
+    if (!gGpu) return nullptr;
+    size_t bytes = 0;
+    void* p = gGpu->aiBuffer(slot, which, &bytes);
+    return p ? env->NewDirectByteBuffer(p, static_cast<jlong>(bytes)) : nullptr;
+}
+
+JNIEXPORT void JNICALL Java_com_theawesomeray_vespercine_AiNr_nativeJobDone(JNIEnv*, jobject, jint slot, jlong frameId, jdouble ms,
+                                                                           jboolean ok) {
+    if (gGpu) gGpu->aiJobDone(slot, static_cast<uint64_t>(frameId), ms, ok == JNI_TRUE);
+}
+
+JNIEXPORT void JNICALL Java_com_theawesomeray_vespercine_AiNr_nativeLog(JNIEnv* env, jobject, jstring msg) {
+    if (!msg) return;
+    const char* c = env->GetStringUTFChars(msg, nullptr);
+    vesperLog(ANDROID_LOG_INFO, "Vesper_AiNr", "%s", c);
+    env->ReleaseStringUTFChars(msg, c);
 }
 
 JNIEXPORT jint JNICALL Java_com_theawesomeray_vespercine_MainActivity_nativeSetViewfinderSurface(JNIEnv* env, jobject, jobject surface) {

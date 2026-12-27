@@ -13,6 +13,8 @@
 #include "shaders/green_fp16_exact_spv.h"
 #include "shaders/npu_pack_spv.h"
 #include "shaders/npu_unpack_spv.h"
+#include "shaders/ai_pack_spv.h"
+#include "shaders/ai_apply_spv.h"
 #include <android/hardware_buffer.h>
 
 #include <algorithm>
@@ -276,13 +278,15 @@ bool VulkanEngine::createPipelines() {
     }
 
     VkDescriptorPoolSize sizes[] = {
-        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 16 * kRingSize},
-        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 14 * kRingSize},
-        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 36 * kRingSize},
+        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 20 * kRingSize},
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 16 * kRingSize},
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 48 * kRingSize},
         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 10 * kRingSize},
     };
     VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    dpi.maxSets = 14 * kRingSize; // unpack + green, render/clean/align/npuClean per parity, npuPack/npuUnpack per buffer
+    // unpack + green, render/clean/align/npuClean per parity, npuPack/npuUnpack per buffer,
+    // AI: pack + apply, clean per parity.
+    dpi.maxSets = 18 * kRingSize;
     dpi.poolSizeCount = 4;
     dpi.pPoolSizes = sizes;
     if (vkCreateDescriptorPool(device_, &dpi, nullptr, &descPool_) != VK_SUCCESS) return false;
@@ -309,6 +313,14 @@ bool VulkanEngine::createPipelines() {
         }
         ai.pSetLayouts = &greenLayout_;
         if (vkAllocateDescriptorSets(device_, &ai, &s.greenSet) != VK_SUCCESS) return false;
+        // AI noise reduction: same binding types as npu pack / unpack.
+        ai.pSetLayouts = &npuPackLayout_;
+        if (vkAllocateDescriptorSets(device_, &ai, &s.aiPackSet) != VK_SUCCESS) return false;
+        ai.pSetLayouts = &npuUnpackLayout_;
+        if (vkAllocateDescriptorSets(device_, &ai, &s.aiApplySet) != VK_SUCCESS) return false;
+        ai.pSetLayouts = &cleanLayout_;
+        for (int par = 0; par < 2; ++par)
+            if (vkAllocateDescriptorSets(device_, &ai, &s.aiCleanSets[par]) != VK_SUCCESS) return false;
     }
 
     VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
@@ -358,7 +370,9 @@ bool VulkanEngine::createPipelines() {
              makePipe(kGreenFp16Probe1Spv, sizeof(kGreenFp16Probe1Spv), greenLayout_, greenPipeLayout_, greenProbe1Pipe_) &&
              makePipe(kGreenFp16Probe2Spv, sizeof(kGreenFp16Probe2Spv), greenLayout_, greenPipeLayout_, greenProbe2Pipe_))) &&
            makePipe(kNpu_packSpv, sizeof(kNpu_packSpv), npuPackLayout_, npuPackPipeLayout_, npuPackPipe_, sizeof(int32_t)) &&
-           makePipe(kNpu_unpackSpv, sizeof(kNpu_unpackSpv), npuUnpackLayout_, npuUnpackPipeLayout_, npuUnpackPipe_, sizeof(int32_t));
+           makePipe(kNpu_unpackSpv, sizeof(kNpu_unpackSpv), npuUnpackLayout_, npuUnpackPipeLayout_, npuUnpackPipe_, sizeof(int32_t)) &&
+           makePipe(kAi_packSpv, sizeof(kAi_packSpv), npuPackLayout_, aiPackPipeLayout_, aiPackPipe_, 12 * sizeof(float)) &&
+           makePipe(kAi_applySpv, sizeof(kAi_applySpv), npuUnpackLayout_, aiApplyPipeLayout_, aiApplyPipe_, 12 * sizeof(float));
 }
 
 void VulkanEngine::release() {
@@ -367,6 +381,7 @@ void VulkanEngine::release() {
         if (instance_) { vkDestroyInstance(instance_, nullptr); instance_ = VK_NULL_HANDLE; }
         return;
     }
+    aiStopWorker();
     drainAll();
     stopSubmitThread();
     if (npuAllocThread_.joinable()) npuAllocThread_.join();
@@ -390,6 +405,14 @@ void VulkanEngine::release() {
     if (cleanPipe_) vkDestroyPipeline(device_, cleanPipe_, nullptr);
     if (alignPipe_) vkDestroyPipeline(device_, alignPipe_, nullptr);
     if (greenPipe_) vkDestroyPipeline(device_, greenPipe_, nullptr);
+    for (VkPipeline* p : {&aiPackPipe_, &aiApplyPipe_}) {
+        if (*p) vkDestroyPipeline(device_, *p, nullptr);
+        *p = VK_NULL_HANDLE;
+    }
+    for (VkPipelineLayout* l : {&aiPackPipeLayout_, &aiApplyPipeLayout_}) {
+        if (*l) vkDestroyPipelineLayout(device_, *l, nullptr);
+        *l = VK_NULL_HANDLE;
+    }
     if (npuPackPipe_) vkDestroyPipeline(device_, npuPackPipe_, nullptr);
     if (npuUnpackPipe_) vkDestroyPipeline(device_, npuUnpackPipe_, nullptr);
     if (npuPackPipeLayout_) vkDestroyPipelineLayout(device_, npuPackPipeLayout_, nullptr);
@@ -997,6 +1020,7 @@ void VulkanEngine::destroyResources() {
     destroyImage(vfImage_);
     destroyImage(greenImage_);
     destroyNpuBuffers();
+    destroyAiResources();
     historyValid_ = false;
     alignThrottled_ = false;
     nrThrottled_ = false;
@@ -1113,7 +1137,10 @@ void VulkanEngine::writeDescriptors(Slot& s, int par) {
     VkDescriptorBufferInfo raw{s.raw.buffer, 0, VK_WHOLE_SIZE};
     VkDescriptorBufferInfo shading{s.shading.buffer, 0, VK_WHOLE_SIZE};
     VkDescriptorBufferInfo p010{s.p010.buffer, 0, VK_WHOLE_SIZE};
-    VkDescriptorImageInfo quadStorage{VK_NULL_HANDLE, quadImage_.view, VK_IMAGE_LAYOUT_GENERAL};
+    // With AI noise reduction each slot keeps its own quad / HQ detail until its delayed render.
+    const Image& quad = aiActive_ ? s.aiQuad : quadImage_;
+    const Image& green = aiActive_ ? s.aiGreen : greenImage_;
+    VkDescriptorImageInfo quadStorage{VK_NULL_HANDLE, quad.view, VK_IMAGE_LAYOUT_GENERAL};
     VkDescriptorImageInfo cleanStorage{VK_NULL_HANDLE, target.view, VK_IMAGE_LAYOUT_GENERAL};
     VkDescriptorImageInfo historyStorage{VK_NULL_HANDLE, prev.view, VK_IMAGE_LAYOUT_GENERAL};
     VkDescriptorImageInfo quadSampled{sampler_, target.view, VK_IMAGE_LAYOUT_GENERAL};
@@ -1121,9 +1148,9 @@ void VulkanEngine::writeDescriptors(Slot& s, int par) {
     VkDescriptorImageInfo histLow{VK_NULL_HANDLE, histLowImage_.view, VK_IMAGE_LAYOUT_GENERAL};
     VkDescriptorImageInfo motion{VK_NULL_HANDLE, motionImage_.view, VK_IMAGE_LAYOUT_GENERAL};
     VkDescriptorImageInfo vf{VK_NULL_HANDLE, vfImage_.view, VK_IMAGE_LAYOUT_GENERAL};
-    VkDescriptorImageInfo greenStorage{VK_NULL_HANDLE, greenImage_.view, VK_IMAGE_LAYOUT_GENERAL};
-    VkDescriptorImageInfo greenSampled{sampler_, greenImage_.view, VK_IMAGE_LAYOUT_GENERAL};
-    VkDescriptorImageInfo quadRawSampled{sampler_, quadImage_.view, VK_IMAGE_LAYOUT_GENERAL};
+    VkDescriptorImageInfo greenStorage{VK_NULL_HANDLE, green.view, VK_IMAGE_LAYOUT_GENERAL};
+    VkDescriptorImageInfo greenSampled{sampler_, green.view, VK_IMAGE_LAYOUT_GENERAL};
+    VkDescriptorImageInfo quadRawSampled{sampler_, quad.view, VK_IMAGE_LAYOUT_GENERAL};
 
     auto w = [](VkDescriptorSet set, uint32_t binding, VkDescriptorType type) {
         VkWriteDescriptorSet x{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
@@ -1193,6 +1220,40 @@ void VulkanEngine::writeDescriptors(Slot& s, int par) {
     writes[26].pImageInfo = &quadRawSampled;
     writes[27].pImageInfo = &historySampled;
     vkUpdateDescriptorSets(device_, 28, writes, 0, nullptr);
+    if (!aiActive_) return;
+    // AI: clean reads the denoised quad; pack reads the quad, writes the model input;
+    // apply reads the quad + model output, writes the denoised quad.
+    VkDescriptorImageInfo aiDen{VK_NULL_HANDLE, aiDenImage_.view, VK_IMAGE_LAYOUT_GENERAL};
+    VkDescriptorBufferInfo aiIn{s.aiIn.buffer, 0, VK_WHOLE_SIZE};
+    VkDescriptorBufferInfo aiOut{s.aiOut.buffer, 0, VK_WHOLE_SIZE};
+    const VkDescriptorSet aiClean = s.aiCleanSets[par];
+    VkWriteDescriptorSet aw[12] = {
+        w(aiClean, 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER),
+        w(aiClean, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+        w(aiClean, 2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+        w(aiClean, 3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+        w(aiClean, 4, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+        w(s.aiPackSet, 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER),
+        w(s.aiPackSet, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+        w(s.aiPackSet, 2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
+        w(s.aiApplySet, 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER),
+        w(s.aiApplySet, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+        w(s.aiApplySet, 2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
+        w(s.aiApplySet, 3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+    };
+    aw[0].pBufferInfo = &params;
+    aw[1].pImageInfo = &aiDen;
+    aw[2].pImageInfo = &historyStorage;
+    aw[3].pImageInfo = &cleanStorage;
+    aw[4].pImageInfo = &motion;
+    aw[5].pBufferInfo = &params;
+    aw[6].pImageInfo = &quadStorage;
+    aw[7].pBufferInfo = &aiIn;
+    aw[8].pBufferInfo = &params;
+    aw[9].pImageInfo = &quadStorage;
+    aw[10].pBufferInfo = &aiOut;
+    aw[11].pImageInfo = &aiDen;
+    vkUpdateDescriptorSets(device_, 12, aw, 0, nullptr);
 }
 
 // ---------------------------------------------------------------------------
@@ -1342,7 +1403,8 @@ void VulkanEngine::presentCpuFallback(Slot& s) {
 // Per-frame
 // ---------------------------------------------------------------------------
 
-bool VulkanEngine::processFrame(const FrameInput& in, int* encoderSlot) {
+bool VulkanEngine::processFrame(const FrameInput& in, int* encoderSlot, int64_t* renderedTimestampNs) {
+    if (renderedTimestampNs) *renderedTimestampNs = 0;
     std::lock_guard<std::mutex> lock(frameMutex_);
     if (!initialized_ || !in.raw) return false;
     startSubmitThread();
@@ -1358,6 +1420,11 @@ bool VulkanEngine::processFrame(const FrameInput& in, int* encoderSlot) {
     if (g.rawW <= 0 || g.rawH <= 0 || g.outW <= 0 || g.outH <= 0 || (g.outW & 1) || (g.outH & 1)) return false;
     if (in.rawSize > static_cast<size_t>(g.stride) * g.rawH) return false;
     if (!ensureResources(g)) return false;
+    // AI noise reduction on/off: only between takes (it changes the frame timing).
+    if (!encoderSlot) {
+        const bool wantAi = aiStrength_.load() > 0.0f && aiWorkerReady_.load() && aiModelFits(g);
+        if (wantAi != aiActive_ && !switchAiMode(wantAi)) VK_LOGW("AI noise reduction: switching %s failed", wantAi ? "on" : "off");
+    }
     applyPendingWindow();
     if (swapchainStale_ && window_ && !cpuFallback_) {
         destroySwapchain();
@@ -1396,6 +1463,9 @@ bool VulkanEngine::processFrame(const FrameInput& in, int* encoderSlot) {
         repairRawDefects(in.raw, static_cast<uint8_t*>(s.raw.mapped), in.params.rawInfo[0], in.params.rawInfo[1],
                          in.params.rawInfo[2], in.defects, in.defectCount);
     if (in.shading && g.shadingFloats > 0) std::memcpy(s.shading.mapped, in.shading, sizeof(float) * g.shadingFloats);
+    if (aiActive_) return processFrameAi(in, g, idx, encoderSlot, renderedTimestampNs, t0, tWait);
+    s.renderFence = VK_NULL_HANDLE;
+    if (renderedTimestampNs) *renderedTimestampNs = in.timestampNs;
     FrameParams params = in.params;
     params.flags[0] = encoderSlot ? 1 : 0;
     params.flags[1] = swapRB_ && swapchain_ ? 1 : 0;
@@ -1903,8 +1973,10 @@ void VulkanEngine::setBudgetGuard(bool enabled) {
 const uint8_t* VulkanEngine::waitEncoderFrame(int slot, size_t* size) {
     if (slot < 0 || slot >= kRingSize) return nullptr;
     Slot& s = slots_[slot];
-    // The camera thread won't reset this fence while encoderHold is set.
-    if (vkWaitForFences(device_, 1, &s.fence, VK_TRUE, 1'000'000'000ull) != VK_SUCCESS) return nullptr;
+    // The camera thread won't reset this fence while encoderHold is set. With AI noise
+    // reduction the P010 is written by a later submission (renderFence).
+    VkFence f = s.renderFence ? s.renderFence : s.fence;
+    if (vkWaitForFences(device_, 1, &f, VK_TRUE, 1'000'000'000ull) != VK_SUCCESS) return nullptr;
     if (!s.p010.coherent) {
         VkMappedMemoryRange r{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
         r.memory = s.p010.memory;
@@ -1922,6 +1994,457 @@ void VulkanEngine::releaseEncoderFrame(int slot) {
         slots_[slot].encoderHold = false;
     }
     encoderCv_.notify_all();
+}
+
+// ---------------------------------------------------------------------------
+// AI noise reduction (0.34.0, developer beta)
+// ---------------------------------------------------------------------------
+// Frame N's command buffer holds stage 1 of N (upload -> unpack -> HQ -> ai_pack
+// into the slot's own quad / detail images and model-input buffer) and stage 2
+// of N - kAiDelay (ai_apply if its NPU result arrived -> align -> clean ->
+// render). The NPU worker (Kotlin, LiteRT) takes a slot once its fence signals
+// and writes the slot's model output. A result that isn't there when its frame
+// is rendered is "late": that frame takes the normal chroma NR instead.
+
+namespace {
+struct AiPush {
+    float so[4];
+    float quant[4];
+    float model[4];
+};
+static_assert(sizeof(AiPush) == 48, "AiPush must match ai_common.glsl");
+} // namespace
+
+bool VulkanEngine::aiModelFits(const Geometry& g) const {
+    std::lock_guard<std::mutex> lk(aiMutex_);
+    return aiModel_.width == g.rawW / 2 && aiModel_.height == g.rawH / 2 && aiPackPipe_ && aiApplyPipe_;
+}
+
+void VulkanEngine::setAiNr(float strength, const AiNrModel& model, bool workerReady) {
+    {
+        std::lock_guard<std::mutex> lk(aiMutex_);
+        aiModel_ = model;
+        aiStop_ = false;
+    }
+    aiStrength_ = std::clamp(strength, 0.0f, 1.0f);
+    aiWorkerReady_ = workerReady;
+    VK_LOGI("AI noise reduction: strength %.2f, model %dx%d, worker %s", strength, model.width, model.height,
+            workerReady ? "ready" : "not ready");
+}
+
+void VulkanEngine::aiStopWorker() {
+    {
+        std::lock_guard<std::mutex> lk(aiMutex_);
+        aiStop_ = true;
+        aiAccepting_ = false;
+        aiJobs_.clear();
+    }
+    aiCv_.notify_all();
+}
+
+VulkanEngine::AiStats VulkanEngine::aiStats() const {
+    AiStats st;
+    st.active = aiActive_;
+    st.used = aiUsed_.load();
+    st.late = aiLate_.load();
+    st.done = aiDone_.load();
+    st.lastMs = aiLastMs_.load();
+    return st;
+}
+
+void* VulkanEngine::aiBuffer(int slot, int which, size_t* bytes) {
+    std::lock_guard<std::mutex> lk(aiMutex_);
+    if (slot < 0 || slot >= kRingSize || !aiAccepting_) return nullptr;
+    Buffer& b = which == 0 ? slots_[slot].aiIn : slots_[slot].aiOut;
+    if (bytes) *bytes = static_cast<size_t>(b.size);
+    return b.mapped;
+}
+
+int VulkanEngine::aiNextJob(int timeoutMs, uint64_t* frameId, uint64_t* generation) {
+    const auto deadline = Clock::now() + std::chrono::milliseconds(timeoutMs);
+    std::unique_lock<std::mutex> lk(aiMutex_);
+    for (;;) {
+        if (!aiCv_.wait_until(lk, deadline, [&] { return aiStop_ || (aiAccepting_ && !aiJobs_.empty()); })) return -1;
+        if (aiStop_ || !aiAccepting_) return -1;
+        // Fallen behind: only the newest frame can still be on time.
+        auto job = aiJobs_.back();
+        aiJobs_.clear();
+        Slot& s = slots_[job.first];
+        // Wait for the frame's GPU work (polling: the camera thread may reset this
+        // fence once the slot is reused, so never block in vkWaitForFences here).
+        for (;;) {
+            if (s.aiFrameId != job.second || !aiAccepting_ || aiStop_) break; // slot reused / AI off
+            VkResult r = vkGetFenceStatus(device_, s.fence);
+            if (r == VK_SUCCESS) {
+                if (!s.aiIn.coherent) {
+                    VkMappedMemoryRange mr{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+                    mr.memory = s.aiIn.memory;
+                    mr.size = VK_WHOLE_SIZE;
+                    vkInvalidateMappedMemoryRanges(device_, 1, &mr);
+                }
+                aiBusySlot_ = job.first;
+                if (frameId) *frameId = job.second;
+                if (generation) *generation = aiGeneration_;
+                return job.first;
+            }
+            if (r != VK_NOT_READY) break;
+            if (Clock::now() > deadline) {
+                // GPU still busy: keep the job for the next call unless a newer frame came in.
+                if (aiJobs_.empty()) aiJobs_.push_back(job);
+                return -1;
+            }
+            lk.unlock();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            lk.lock();
+        }
+        if (Clock::now() > deadline) return -1;
+    }
+}
+
+void VulkanEngine::aiJobDone(int slot, uint64_t frameId, double ms, bool ok) {
+    {
+        std::lock_guard<std::mutex> lk(aiMutex_);
+        if (aiBusySlot_ == slot) aiBusySlot_ = -1;
+        if (slot >= 0 && slot < kRingSize && ok && aiAccepting_) {
+            Slot& s = slots_[slot];
+            if (s.aiFrameId == frameId) {
+                if (!s.aiOut.coherent) {
+                    VkMappedMemoryRange mr{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+                    mr.memory = s.aiOut.memory;
+                    mr.size = VK_WHOLE_SIZE;
+                    vkFlushMappedMemoryRanges(device_, 1, &mr);
+                }
+                s.aiReady = frameId;
+            }
+        }
+    }
+    if (ok) ++aiDone_;
+    aiLastMs_ = ms;
+    aiCv_.notify_all();
+}
+
+void VulkanEngine::destroyAiResources() {
+    {
+        // The worker must be done with the buffers before they go.
+        std::unique_lock<std::mutex> lk(aiMutex_);
+        aiAccepting_ = false;
+        aiJobs_.clear();
+        aiCv_.notify_all();
+        aiCv_.wait_for(lk, std::chrono::seconds(5), [&] { return aiBusySlot_ < 0; });
+        ++aiGeneration_;
+        for (auto& s : slots_) { s.aiFrameId = 0; s.aiReady = 0; }
+    }
+    if (!device_) return;
+    for (auto& s : slots_) {
+        destroyImage(s.aiQuad);
+        destroyImage(s.aiGreen);
+        destroyBuffer(s.aiIn);
+        destroyBuffer(s.aiOut);
+        s.aiPacked = false;
+        s.renderFence = VK_NULL_HANDLE;
+    }
+    destroyImage(aiDenImage_);
+    aiPending_.clear();
+    aiActive_ = false;
+}
+
+// Camera thread, not recording: waits for the GPU, (de)allocates the per-slot
+// images / buffers and rewrites the descriptors.
+bool VulkanEngine::switchAiMode(bool on) {
+    drainAll();
+    destroyAiResources();
+    historyValid_ = false;
+    motionValid_ = false;
+    if (!on) {
+        for (auto& s : slots_) writeDescriptors(s);
+        VK_LOGI("AI noise reduction: off (NPU results used %llu, late %llu since launch)",
+                static_cast<unsigned long long>(aiUsed_.load()), static_cast<unsigned long long>(aiLate_.load()));
+        return true;
+    }
+    const uint32_t qw = static_cast<uint32_t>(geom_.rawW / 2), qh = static_cast<uint32_t>(geom_.rawH / 2);
+    const VkDeviceSize tensorBytes = static_cast<VkDeviceSize>(qw) * qh * 4; // NHWC int8, 4 channels
+    bool ok = createImage(qw, qh, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT, aiDenImage_);
+    for (auto& s : slots_) {
+        ok = ok &&
+             createImage(qw, qh, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, s.aiQuad) &&
+             createImage(hqSupported_ ? qw : 1u, hqSupported_ ? qh : 1u, hqSupported_ ? hqFormat_ : VK_FORMAT_R16G16B16A16_SFLOAT,
+                         VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, s.aiGreen) &&
+             createBuffer(tensorBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true, s.aiIn) &&    // CPU reads it
+             createBuffer(tensorBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false, s.aiOut);    // CPU writes it
+    }
+    if (!ok) {
+        VK_LOGE("AI noise reduction: out of GPU memory");
+        destroyAiResources();
+        for (auto& s : slots_) writeDescriptors(s);
+        return false;
+    }
+    for (auto& s : slots_) std::memset(s.aiOut.mapped, 0, static_cast<size_t>(tensorBytes));
+    VkCommandBuffer cb = slots_[0].cmd;
+    vkResetCommandBuffer(cb, 0);
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(cb, &bi);
+    std::vector<VkImageMemoryBarrier> bars;
+    bars.push_back(imageBarrier(aiDenImage_.image, 0, VK_ACCESS_SHADER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL));
+    for (auto& s : slots_) {
+        bars.push_back(imageBarrier(s.aiQuad.image, 0, VK_ACCESS_SHADER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL));
+        bars.push_back(imageBarrier(s.aiGreen.image, 0, VK_ACCESS_SHADER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL));
+    }
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr,
+                         static_cast<uint32_t>(bars.size()), bars.data());
+    vkEndCommandBuffer(cb);
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &cb;
+    {
+        std::lock_guard<std::mutex> q(queueMutex_);
+        vkQueueSubmit(queue_, 1, &si, VK_NULL_HANDLE);
+        vkQueueWaitIdle(queue_);
+    }
+    aiActive_ = true;
+    for (auto& s : slots_) writeDescriptors(s);
+    aiPending_.clear();
+    {
+        std::lock_guard<std::mutex> lk(aiMutex_);
+        aiAccepting_ = true;
+        aiStop_ = false; // after a camera restart (release() stopped the worker hand-off)
+    }
+    graceFrames_ = 48;
+    VK_LOGI("AI noise reduction: on (%ux%u, %d slots, %.1f MB of buffers)", qw, qh, kRingSize,
+            2.0 * kRingSize * tensorBytes / 1e6);
+    return true;
+}
+
+bool VulkanEngine::processFrameAi(const FrameInput& in, const Geometry& g, int idx, int* encoderSlot, int64_t* renderedTs,
+                                  Clock::time_point t0, Clock::time_point tWait) {
+    Slot& s = slots_[idx];
+    const uint32_t qw = static_cast<uint32_t>(g.rawW / 2), qh = static_cast<uint32_t>(g.rawH / 2);
+    const bool vfPaused = vfPaused_;
+    const float strength = aiStrength_.load();
+
+    // ---- stage 1 parameters (this frame) ----
+    FrameParams params = in.params;
+    if (!g.shadingFloats) { params.quadInfo[2] = 0; params.quadInfo[3] = 0; }
+    if (!hqSupported_ || hqThrottled_) params.flags[3] &= ~16;
+    const bool hq = (params.flags[3] & 16) != 0;
+    s.aiParams = params;
+    s.timestampNs = in.timestampNs;
+    s.aiS = in.aiNoiseS;
+    s.aiO = in.aiNoiseO;
+    std::memcpy(s.params.mapped, &params, sizeof(params));
+    AiNrModel model;
+    bool pack;
+    uint64_t frameId;
+    {
+        std::lock_guard<std::mutex> lk(aiMutex_);
+        model = aiModel_;
+        frameId = ++aiFrameCounter_;
+        s.aiFrameId = frameId; // before the fence is reset: a worker still polling it lets go
+        s.aiReady = 0;
+        for (auto it = aiJobs_.begin(); it != aiJobs_.end();) it = it->first == idx ? aiJobs_.erase(it) : it + 1;
+        pack = strength > 0.0f && aiWorkerReady_.load() && aiBusySlot_ != idx && in.aiNoiseS > 0.0f;
+    }
+    s.aiPacked = pack;
+
+    // ---- stage 2 (frame kAiDelay calls ago) ----
+    int m = -1;
+    if (static_cast<int>(aiPending_.size()) >= kAiDelay) {
+        m = aiPending_.front();
+        aiPending_.pop_front();
+    }
+    bool useAi = false, align = false, temporal = false;
+    if (m >= 0) {
+        Slot& ms = slots_[m];
+        {
+            std::lock_guard<std::mutex> lk(aiMutex_);
+            useAi = ms.aiPacked && ms.aiFrameId != 0 && ms.aiReady == ms.aiFrameId && strength > 0.0f;
+        }
+        if (ms.aiPacked) ++(useAi ? aiUsed_ : aiLate_);
+        FrameParams p = ms.aiParams;
+        p.flags[0] = encoderSlot ? 1 : 0;
+        p.flags[1] = swapRB_ && swapchain_ ? 1 : 0;
+        p.flags[2] = window_ && !vfPaused ? 1 : 0;
+        if (nrThrottled_) {
+            p.cleanFlags[1] = 0;
+            p.noise[1] = 0.0f;
+        }
+        if (useAi) p.noise[1] = 0.0f; // the model replaces the GPU chroma NR
+        temporal = p.cleanFlags[1] != 0;
+        p.cleanFlags[2] = temporal && historyValid_ ? 1 : 0;
+        alignRequested_ = temporal && p.cleanFlags[3] != 0;
+        const bool wantAlign = p.cleanFlags[2] != 0 && p.cleanFlags[3] != 0 && !alignThrottled_;
+        if (!wantAlign) p.cleanFlags[3] = 0;
+        const int forcedInterval = alignInterval_;
+        const uint32_t alignEvery = forcedInterval > 0 ? static_cast<uint32_t>(forcedInterval) : (alignReduced_ ? 4u : 2u);
+        align = wantAlign && (!motionValid_ || (++alignTick_ % alignEvery) == 0);
+        motionValid_ = wantAlign;
+        std::memcpy(ms.params.mapped, &p, sizeof(p)); // stage 1 of frame m is done (fence waited)
+    }
+    auto tCopy = Clock::now();
+
+    VkCommandBuffer cb = s.cmd;
+    vkResetCommandBuffer(cb, 0);
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(cb, &bi);
+    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    mb.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                       VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_UNIFORM_READ_BIT;
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+    VkMemoryBarrier passDone{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    passDone.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    passDone.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    auto computeBarrier = [&] {
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+                             1, &passDone, 0, nullptr, 0, nullptr);
+    };
+    const uint32_t q0 = static_cast<uint32_t>(idx) * kStamps;
+    if (queryPool_) {
+        vkCmdResetQueryPool(cb, queryPool_, q0, kStamps);
+        vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, queryPool_, q0);
+    }
+    auto aiPush = [&](float so, float sO) {
+        AiPush pc{{so, sO, strength, 0.0f},
+                  {model.inScale, model.inZeroPoint, model.outScale, model.outZeroPoint},
+                  {model.grainScale, model.hpMax, model.zMax, 0.0f}};
+        return pc;
+    };
+
+    // Stage 1: this frame's quad, HQ detail and model input.
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, unpackPipe_);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, unpackPipeLayout_, 0, 1, &s.unpackSet, 0, nullptr);
+    {
+        uint32_t groups = static_cast<uint32_t>((g.rawW + 3) / 4);
+        vkCmdDispatch(cb, (groups + 15) / 16, static_cast<uint32_t>((g.rawH / 2 + 7) / 8), 1);
+    }
+    computeBarrier();
+    if (hq) {
+        VkPipeline greenPipe = (experiments_ & kExpHqExactShading) && greenExactPipe_ ? greenExactPipe_ : greenPipe_;
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, greenPipe);
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, greenPipeLayout_, 0, 1, &s.greenSet, 0, nullptr);
+        vkCmdDispatch(cb, (qw + 31) / 32, (qh + 15) / 16, 1);
+    }
+    if (pack) {
+        AiPush pc = aiPush(in.aiNoiseS, in.aiNoiseO);
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, aiPackPipe_);
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, aiPackPipeLayout_, 0, 1, &s.aiPackSet, 0, nullptr);
+        vkCmdPushConstants(cb, aiPackPipeLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+        vkCmdDispatch(cb, (qw + 15) / 16, (qh + 7) / 8, 1);
+    }
+    computeBarrier();
+    if (queryPool_) vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, queryPool_, q0 + 1);
+
+    // Stage 2: the delayed frame.
+    if (m >= 0) {
+        Slot& ms = slots_[m];
+        if (useAi) {
+            AiPush pc = aiPush(ms.aiS, ms.aiO);
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, aiApplyPipe_);
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, aiApplyPipeLayout_, 0, 1, &ms.aiApplySet, 0, nullptr);
+            vkCmdPushConstants(cb, aiApplyPipeLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+            vkCmdDispatch(cb, (qw + 15) / 16, (qh + 7) / 8, 1);
+            computeBarrier();
+        }
+        if (align) {
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, alignPipe_);
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, alignPipeLayout_, 0, 1, &ms.alignSets[pingParity_], 0, nullptr);
+            for (int32_t mode = 0; mode < 2; ++mode) {
+                vkCmdPushConstants(cb, alignPipeLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(mode), &mode);
+                if (mode == 0) vkCmdDispatch(cb, ((qw + 3) / 4 + 15) / 16, ((qh + 3) / 4 + 7) / 8, 1);
+                else vkCmdDispatch(cb, (qw + 31) / 32, (qh + 31) / 32, 1);
+                computeBarrier();
+            }
+        }
+        if (queryPool_) vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, queryPool_, q0 + 2);
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, cleanPipe_);
+        VkDescriptorSet cset = useAi ? ms.aiCleanSets[pingParity_] : ms.cleanSets[pingParity_];
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, cleanPipeLayout_, 0, 1, &cset, 0, nullptr);
+        vkCmdDispatch(cb, (qw + 15) / 16, (qh + 7) / 8, 1);
+        computeBarrier();
+        historyValid_ = temporal;
+        if (queryPool_) vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, queryPool_, q0 + 3);
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, renderPipe_);
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, renderPipeLayout_, 0, 1, &ms.renderSets[pingParity_], 0, nullptr);
+        vkCmdDispatch(cb, (static_cast<uint32_t>(g.outW / 2) + 15) / 16, (static_cast<uint32_t>(g.outH / 2) + 7) / 8, 1);
+        if (window_ && !vfPaused) {
+            VkImageMemoryBarrier vfReady = imageBarrier(vfImage_.image, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                                                        VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
+            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                                 0, nullptr, 0, nullptr, 1, &vfReady);
+            if (!swapchain_ && cpuFallback_) {
+                VkBufferImageCopy region{};
+                region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                region.imageExtent = {static_cast<uint32_t>(g.outW), static_cast<uint32_t>(g.outH), 1};
+                vkCmdCopyImageToBuffer(cb, vfImage_.image, VK_IMAGE_LAYOUT_GENERAL, s.vfReadback.buffer, 1, &region);
+                s.vfReadbackPending = true;
+            }
+        }
+    } else if (queryPool_) {
+        vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, queryPool_, q0 + 2);
+        vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, queryPool_, q0 + 3);
+    }
+    VkMemoryBarrier toHost{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    toHost.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    toHost.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                         0, 1, &toHost, 0, nullptr, 0, nullptr);
+    if (queryPool_) vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queryPool_, q0 + 4);
+    s.timed = queryPool_ != VK_NULL_HANDLE;
+    vkEndCommandBuffer(cb);
+
+    vkResetFences(device_, 1, &s.fence);
+    s.renderFence = VK_NULL_HANDLE;
+    if (m >= 0) slots_[m].renderFence = s.fence; // frame m's P010 is ready when this submission is
+    {
+        SubmitJob job;
+        job.cb = cb;
+        job.fence = s.fence;
+        job.slot = idx;
+        job.present = m >= 0 && swapchain_ && window_ && !swapchainStale_ && !vfPaused;
+        std::lock_guard<std::mutex> lk(submitMutex_);
+        submitJobs_.push_back(job);
+    }
+    submitCv_.notify_one();
+    if (pack) {
+        {
+            std::lock_guard<std::mutex> lk(aiMutex_);
+            aiJobs_.emplace_back(idx, frameId);
+        }
+        aiCv_.notify_all();
+    }
+    aiPending_.push_back(idx);
+
+    if (encoderSlot) {
+        *encoderSlot = -1;
+        if (m >= 0) {
+            std::lock_guard<std::mutex> lk(encoderMutex_);
+            slots_[m].encoderHold = true;
+            *encoderSlot = m;
+        }
+    }
+    if (renderedTs) *renderedTs = m >= 0 ? slots_[m].timestampNs : 0;
+    nextSlot_ = (nextSlot_ + 1) % kRingSize;
+    if (m >= 0) pingParity_ ^= 1;
+
+    const double waitMs = std::chrono::duration<double, std::milli>(tWait - t0).count();
+    accWaitMs_ += waitMs;
+    maxWaitMs_ = std::max(maxWaitMs_, waitMs);
+    accCopyMs_ += std::chrono::duration<double, std::milli>(tCopy - tWait).count();
+    accSubmitMs_ += msSince(tCopy);
+    if (++frameCount_ % 120 == 0) {
+        VK_LOGI("Frame %llu (AI NR): avg wait %.2fms, upload %.2fms, record+queue %.2fms, dropped %llu, GPU %.2fms (budget %.1fms); "
+                "NPU results used %llu, late %llu, last %.1fms",
+                static_cast<unsigned long long>(frameCount_), accWaitMs_ / 120, accCopyMs_ / 120, accSubmitMs_ / 120,
+                static_cast<unsigned long long>(droppedFrames_), gpuFrameMs_, frameBudgetMs_.load(),
+                static_cast<unsigned long long>(aiUsed_.load()), static_cast<unsigned long long>(aiLate_.load()), aiLastMs_.load());
+        for (double& v : passMs_) v = 0;
+        timedFrames_ = 0;
+        accWaitMs_ = accCopyMs_ = accSubmitMs_ = 0;
+        maxWaitMs_ = 0;
+    }
+    return true;
 }
 
 } // namespace vesper

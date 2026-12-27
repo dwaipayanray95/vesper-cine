@@ -62,8 +62,9 @@ class SettingsScreen extends StatefulWidget {
   final VoidCallback? onCaptureCalibration;
   final VoidCallback? onRunGpuBenchmark; // developer tool
   final VoidCallback? onRunGpuAbTest; // developer tool
-  final bool npuNr; // developer: experimental NPU noise reduction (kExpNpuNr)
-  final ValueChanged<bool>? onNpuNrChanged;
+  final double aiNr; // developer beta: AI noise reduction strength on the AI chip, 0 = off
+  final String aiNrState; // worker state: loading / running / error: ...
+  final ValueChanged<double>? onAiNrChanged;
   final VoidCallback? onRunNpuProbe; // developer: NPU latency + fallback probe
   final bool tapLocks;
   final ValueChanged<bool> onTapLocksChanged;
@@ -130,8 +131,9 @@ class SettingsScreen extends StatefulWidget {
     this.onCaptureCalibration,
     this.onRunGpuBenchmark,
     this.onRunGpuAbTest,
-    this.npuNr = false,
-    this.onNpuNrChanged,
+    this.aiNr = 0,
+    this.aiNrState = '',
+    this.onAiNrChanged,
     this.onRunNpuProbe,
     required this.tapLocks,
     required this.onTapLocksChanged,
@@ -164,7 +166,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   late int codec = widget.codec;
   late int recordQuality = widget.recordQuality;
-  late bool npuNr = widget.npuNr;
+  late double aiNr = widget.aiNr;
 
   // Mirrors recorder.cpp: 1080p, 0.9 (HEVC) / 0.63 (AV1) bits per pixel per frame x quality.
   String get _bitrateLabel {
@@ -844,19 +846,23 @@ class _SettingsScreenState extends State<SettingsScreen> {
       'Each speed-up experiment against the normal path, in alternating blocks so heat cancels out (~35 s, best at 60 fps)',
       _button('RUN', widget.onRunGpuAbTest, icon: Icons.compare_arrows),
     ),
-    if (widget.onNpuNrChanged != null)
+    if (widget.onAiNrChanged != null)
       _settingRow(
-        'NPU Noise Reduction',
-        npuNr
-            ? 'ON (experimental): Anscombe pack -> async NPU -> unpack -> TNR (falls back to GPU clean if late)'
-            : 'OFF (default): standard GPU noise reduction path',
+        'AI Noise Reduction (beta)',
+        aiNr <= 0
+            ? 'OFF: the normal noise reduction. ON runs the trained noise reducer on the AI chip (Pixel 10), '
+                'with the picture 2 frames (~80 ms) later; a frame the chip misses gets the normal NR. '
+                'Switches between takes'
+            : 'Strength ${(aiNr * 100).round()}%: the share of the grain the AI removes (lower keeps more texture); '
+                'temporal NR stays as set, colour NR is replaced. '
+                '${widget.aiNrState.isEmpty ? '' : 'Status: ${widget.aiNrState}'}',
         Segmented(
-          options: const ['OFF', 'ON'],
-          selected: npuNr ? 1 : 0,
+          options: const ['OFF', '25', '50', '60', '75', '100'],
+          selected: const [0.0, 0.25, 0.5, 0.6, 0.75, 1.0].indexWhere((v) => (v - aiNr).abs() < 0.01).clamp(0, 5),
           onSelected: (i) {
-            final on = i == 1;
-            setState(() => npuNr = on);
-            widget.onNpuNrChanged?.call(on);
+            final v = const [0.0, 0.25, 0.5, 0.6, 0.75, 1.0][i];
+            setState(() => aiNr = v);
+            widget.onAiNrChanged?.call(v);
           },
         ),
       ),

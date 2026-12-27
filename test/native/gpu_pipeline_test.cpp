@@ -10,6 +10,8 @@
 #include <cstdarg>
 #include <cstdio>
 #include <vector>
+#include <thread>
+#include <atomic>
 
 // --- Host stand-ins for the Android-only symbols the engine links against ---
 extern "C" {
@@ -160,6 +162,33 @@ static bool runFrame(VulkanEngine& gpu, const std::vector<uint8_t>& raw, const F
     gpu.releaseEncoderFrame(slot);
     out.y = reinterpret_cast<const uint16_t*>(copy.data());
     out.uv = out.y + OUT_W * OUT_H;
+    return true;
+}
+
+// AI noise reduction (0.34.0): one camera frame through processFrame. The frame
+// rendered is the one from kAiDelay calls earlier; `out` gets its P010 if any.
+static bool aiStep(VulkanEngine& gpu, const std::vector<uint8_t>& raw, const FrameParams& p, int64_t ts, bool encode,
+                   std::vector<uint16_t>* out, int64_t* renderedTs, float noiseS, float noiseO) {
+    FrameInput in;
+    in.raw = raw.data();
+    in.rawSize = raw.size();
+    in.params = p;
+    in.timestampNs = ts;
+    in.aiNoiseS = noiseS;
+    in.aiNoiseO = noiseO;
+    int slot = -1;
+    if (out) out->clear();
+    if (!gpu.processFrame(in, encode ? &slot : nullptr, renderedTs)) { std::puts("aiStep: processFrame failed"); return false; }
+    if (slot < 0) return true;
+    size_t size = 0;
+    const uint8_t* data = nullptr;
+    for (int attempt = 0; attempt < 60 && !data; ++attempt) data = gpu.waitEncoderFrame(slot, &size);
+    if (!data) { std::puts("aiStep: frame not finished after 60 s"); return false; }
+    if (out) {
+        const uint16_t* w = reinterpret_cast<const uint16_t*>(data);
+        out->assign(w, w + size / 2);
+    }
+    gpu.releaseEncoderFrame(slot);
     return true;
 }
 
@@ -801,6 +830,159 @@ int main() {
         gpu.setRepeatPass(-1);
         check(ok, "benchmark experiments and pass-cost probe frames run", ok, 1);
         check(repeatDiff == 0, "pass-cost probes (a pass run twice) leave the output unchanged", repeatDiff, 0);
+    }
+
+    // 8. AI noise reduction (0.34.0): the frame path with a C++ stand-in for the
+    //    NPU worker (the real one is Kotlin + LiteRT). The model input/output are
+    //    int8 NHWC [1, H, W, 4] like the trained model's.
+    {
+        VulkanEngine::AiNrModel model;
+        model.width = W / 2;
+        model.height = H / 2;
+        model.inScale = 24.0f / 127.0f; model.inZeroPoint = 0;
+        model.outScale = 1.0f / 127.0f; model.outZeroPoint = 0;
+        model.grainScale = 6; model.hpMax = 24; model.zMax = 255;
+        const float aiS = 1e-4f, aiO = 3.3e-5f; // test noise: +-1% uniform (O); a little shot noise so the GAT is defined
+        std::atomic<int> workerMode{0};          // 0: grain 0 (no change), 1: grain = whole detail (a 5x5 blur)
+        std::atomic<bool> workerStop{false}, workerOn{false};
+        std::thread worker([&] {
+            while (!workerStop) {
+                if (!workerOn) { std::this_thread::sleep_for(std::chrono::milliseconds(2)); continue; }
+                uint64_t fid = 0, gen = 0;
+                int slot = gpu.aiNextJob(20, &fid, &gen);
+                if (slot < 0) continue;
+                size_t n = 0;
+                auto* in = static_cast<const int8_t*>(gpu.aiBuffer(slot, 0, &n));
+                auto* o = static_cast<int8_t*>(gpu.aiBuffer(slot, 1, nullptr));
+                if (in && o) {
+                    for (size_t i = 0; i < n; ++i) {
+                        float hp = (in[i] - model.inZeroPoint) * model.inScale;
+                        float g = workerMode == 1 ? hp / model.grainScale : 0.0f;
+                        o[i] = static_cast<int8_t>(std::clamp(std::lround(g / model.outScale + model.outZeroPoint), -128L, 127L));
+                    }
+                }
+                gpu.aiJobDone(slot, fid, 0.1, in && o);
+            }
+        });
+        auto waitDone = [&](uint64_t n) {
+            for (int i = 0; i < 2000 && gpu.aiStats().done < n; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            return gpu.aiStats().done >= n;
+        };
+        struct AiPan : Scene {
+            int shift;
+            explicit AiPan(int s) : shift(s) {}
+            Vec3 at(int x, int y) const override {
+                int sx = x - shift;
+                float v = static_cast<float>(0.08 + 0.06 * std::sin(sx * 0.09) * std::cos(y * 0.07) +
+                                             ((sx / 32 + y / 32) % 2 ? 0.03 : 0.0));
+                return {v * 0.6f, v, v * 0.8f};
+            }
+        };
+        FrameParams panP = baseParams(0);
+        panP.cleanFlags[1] = 1; panP.cleanFlags[3] = 1; // TNR + alignment
+        panP.noise[0] = 0.7f; panP.noise[1] = 0.5f;     // chroma NR on
+        panP.flags[3] |= 16;                            // HQ
+        constexpr int kFrames = 8;
+        std::vector<std::vector<uint8_t>> pans;
+        for (int k = 0; k < kFrames; ++k) pans.push_back(makeNoisyRaw10(AiPan(k * 10), 200 + k));
+        // Reference: today's path.
+        auto normalRun = [&](const FrameParams& p, std::vector<std::vector<uint16_t>>& outs) {
+            P010 fr{};
+            bool ok = runFrame(gpu, raw, baseParams(0), nullptr, fr); // resets temporal history
+            outs.clear();
+            for (int k = 0; k < kFrames; ++k) {
+                ok = runFrame(gpu, pans[k], p, nullptr, fr) && ok;
+                outs.emplace_back(fr.y, fr.y + OUT_W * OUT_H * 3 / 2);
+            }
+            return ok;
+        };
+        // The same frames with AI NR on: frame k's output arrives at call k + kAiDelay.
+        auto aiRun = [&](const FrameParams& p, bool withWorker, std::vector<std::vector<uint16_t>>& outs, int& tsErrors) {
+            gpu.setAiNr(1.0f, model, true);
+            uint64_t done0 = gpu.aiStats().done;
+            int64_t rts = 0;
+            std::vector<uint16_t> o;
+            bool ok = aiStep(gpu, raw, baseParams(0), 1000, false, nullptr, &rts, aiS, aiO); // switches on (not recording)
+            ok = gpu.aiStats().active && ok;
+            uint64_t calls = 1;
+            if (withWorker) ok = waitDone(done0 + calls) && ok;
+            outs.clear();
+            tsErrors = 0;
+            for (int k = 0; k < kFrames + VulkanEngine::kAiDelay; ++k) {
+                const int src = std::min(k, kFrames - 1);
+                ok = aiStep(gpu, pans[src], p, 2000 + k, true, &o, &rts, aiS, aiO) && ok;
+                ++calls;
+                if (withWorker) ok = waitDone(done0 + calls) && ok;
+                const int shown = k - VulkanEngine::kAiDelay; // -1: the reset frame
+                if (shown >= -1 && rts != (shown < 0 ? 1000 : 2000 + shown)) ++tsErrors;
+                if (k < VulkanEngine::kAiDelay - 1) { if (!o.empty()) ++tsErrors; continue; }
+                if (shown >= 0) outs.push_back(o);
+            }
+            gpu.setAiNr(0.0f, model, false);
+            ok = aiStep(gpu, raw, baseParams(0), 9000, false, nullptr, &rts, aiS, aiO) && ok; // switches off
+            ok = !gpu.aiStats().active && ok;
+            return ok;
+        };
+        auto diffStats = [](const std::vector<std::vector<uint16_t>>& a, const std::vector<std::vector<uint16_t>>& b,
+                            int& maxD, double& meanD) {
+            maxD = 0; double sum = 0; size_t n = 0;
+            for (size_t f = 0; f < std::min(a.size(), b.size()); ++f)
+                for (size_t i = 0; i < std::min(a[f].size(), b[f].size()); ++i) {
+                    int d = std::abs((a[f][i] >> 6) - (b[f][i] >> 6));
+                    maxD = std::max(maxD, d); sum += d; ++n;
+                }
+            meanD = n ? sum / n : 0;
+            return a.size() == b.size() && n > 0;
+        };
+        std::vector<std::vector<uint16_t>> ref, ai;
+        int tsErr = 0, maxD = 0;
+        double meanD = 0;
+        bool ok = normalRun(panP, ref);
+        // A: the NPU never answers: every frame falls back to today's processing, byte for byte.
+        const uint64_t late0 = gpu.aiStats().late;
+        ok = aiRun(panP, false, ai, tsErr) && ok;
+        bool same = diffStats(ref, ai, maxD, meanD);
+        std::printf("  AI NR, NPU never answers: %zu frames, max diff %d codes, late %llu, timestamp errors %d\n", ai.size(), maxD,
+                    static_cast<unsigned long long>(gpu.aiStats().late - late0), tsErr);
+        check(ok && same && maxD == 0, "AI NR: late NPU results fall back to the normal path (0 codes)", maxD, 0);
+        check(tsErr == 0, "AI NR: rendered timestamps are those of the frame kAiDelay calls earlier", tsErr, 0);
+        // B: a model that finds no grain: same as the normal path without chroma NR, up to the GAT round trip.
+        FrameParams noChroma = panP;
+        noChroma.noise[1] = 0.0f;
+        ok = normalRun(noChroma, ref) && ok;
+        workerOn = true;
+        workerMode = 0;
+        const uint64_t used0 = gpu.aiStats().used;
+        ok = aiRun(panP, true, ai, tsErr) && ok;
+        same = diffStats(ref, ai, maxD, meanD);
+        const uint64_t used = gpu.aiStats().used - used0;
+        std::printf("  AI NR, zero-grain model: max diff %d codes, mean %.3f vs no chroma NR; NPU results used %llu\n", maxD, meanD,
+                    static_cast<unsigned long long>(used));
+        check(ok && same && used >= static_cast<uint64_t>(kFrames), "AI NR: NPU results are used when on time", static_cast<double>(used), kFrames);
+        check(meanD <= 0.3 && maxD <= 16, "AI NR: zero grain leaves the picture as it was (mean, max codes)", meanD, 0.3);
+        check(tsErr == 0, "AI NR: timestamps with the worker", tsErr, 0);
+        // C: grain = all of the 5x5 detail (a blur): the noise must go down.
+        FrameParams still = baseParams(0); // TNR / chroma NR off, grey: noise is only what the model leaves
+        std::vector<std::vector<uint8_t>> greys;
+        for (int k = 0; k < kFrames; ++k) greys.push_back(makeNoisyRaw10(TestScene(), 300 + k));
+        auto greyStd = [&](int mode) {
+            workerMode = mode;
+            std::swap(pans, greys);
+            std::vector<std::vector<uint16_t>> outs;
+            int e = 0;
+            bool r = aiRun(still, true, outs, e);
+            std::swap(pans, greys);
+            if (!r || outs.empty()) return -1.0;
+            P010 fr{outs.back().data(), outs.back().data() + OUT_W * OUT_H};
+            return regionStdDevY(fr, OUT_W / 8, OUT_H * 5 / 8, OUT_W * 3 / 4, OUT_H / 4);
+        };
+        const double stdZero = greyStd(0), stdBlur = greyStd(1);
+        std::printf("  AI NR, grey noise (Y std): zero-grain model %.2f, blur model %.2f\n", stdZero, stdBlur);
+        check(stdZero > 0 && stdBlur > 0 && stdBlur < 0.6 * stdZero, "AI NR: removing the model's grain lowers the noise", stdBlur,
+              0.6 * stdZero);
+        workerStop = true;
+        worker.join();
+        check(ok, "AI NR frames run", ok, 1);
     }
 
     // 7. Ring: many frames in a row must all complete (fence/slot reuse).

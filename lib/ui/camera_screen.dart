@@ -163,6 +163,12 @@ class _CameraScreenState extends State<CameraScreen> with SingleTickerProviderSt
   ScopeMode _scopeMode = ScopeMode.off;
   Scopes? _scopes;
   bool _gpuGuard = true; // auto-pause optional passes when frames would drop
+  // AI noise reduction (developer beta, 0.34.0): strength 0 (off) .. 1 on the AI chip.
+  double _aiNr = 0;
+  String _aiNrState = '';
+  int _aiNrPrevUsed = 0, _aiNrPrevLate = 0;
+  double _aiNrLateShare = 0; // share of late NPU results over the last ~2 s
+  DateTime _aiNrSampled = DateTime.fromMillisecondsSinceEpoch(0);
   bool _oversampling = true; // HQ: full-sensor luma, anti-alias downscaled
   int _sharpening = 1; // detail enhancement 0 off, 1 low, 2 medium, 3 high
   bool _magnify = false; // focus magnifier: viewfinder punched in around the focus point
@@ -394,6 +400,7 @@ class _CameraScreenState extends State<CameraScreen> with SingleTickerProviderSt
     _engine.setSharpening(_sharpening);
     _engine.setOversampling(_oversampling);
     _engine.setBudgetGuard(_gpuGuard);
+    if (kDevTools) _applyAiNr();
     _engine.setNativeIsos(_isoAnalysis?.baseIso ?? 0, _isoAnalysis?.hcgIso ?? 0);
     _engine.useColorProfile(_useProfile);
     _engine.setScopes(_scopeMode != ScopeMode.off);
@@ -1468,6 +1475,7 @@ class _CameraScreenState extends State<CameraScreen> with SingleTickerProviderSt
     'sharpening': _sharpening,
     'oversampling': _oversampling,
     'gpuGuard': _gpuGuard,
+    'aiNr': _aiNr,
     'codec': _codec,
     'recordQuality': _recordQuality,
     'gyroflow': _gyroflow,
@@ -1519,6 +1527,7 @@ class _CameraScreenState extends State<CameraScreen> with SingleTickerProviderSt
       _sharpening = get('sharpening', _sharpening).clamp(0, 3);
       _oversampling = get('oversampling', _oversampling);
       _gpuGuard = kDevTools ? get('gpuGuard', _gpuGuard) : true; // release: the guard is always on
+      _aiNr = kDevTools ? get('aiNr', _aiNr).clamp(0.0, 1.0) : 0.0; // developer beta only
       _codec = get('codec', _codec).clamp(0, 1);
       _recordQuality = get('recordQuality', _recordQuality).clamp(0, 2);
       _gyroflow = get('gyroflow', _gyroflow);
@@ -1640,6 +1649,31 @@ class _CameraScreenState extends State<CameraScreen> with SingleTickerProviderSt
         'shot ${_shotNoise.length} ISOs; hot pixels ${_defects.length ~/ 2})', tag: 'Vesper_UI');
     _engine.setSensorProfile(col(dark, 'iso'), col(dark, 'factor'), _defects.map((e) => (e as num).toInt()).toList());
     _engine.setShotNoiseProfile(col(shot, 'iso'), col(shot, 'factor'));
+    _engine.setAiShotNoiseProfile(col(_shotNoise, 'iso'), col(_shotNoise, 'factor'));
+  }
+
+  /// AI noise reduction (developer beta): starts / stops the AI-chip worker. The
+  /// engine switches to the two-frames-delayed path between takes, never mid-take.
+  Future<void> _applyAiNr() async {
+    final r = await _engine.setAiNr(_aiNr);
+    final state = '${r['state'] ?? ''}';
+    _engine.log('AI noise reduction: ${_aiNr > 0 ? '${(_aiNr * 100).round()}%' : 'OFF'} -> $state'
+        '${(r['model'] ?? '') != '' ? ' (${r['model']})' : ''}', tag: 'Vesper_UI');
+    if (mounted) setState(() => _aiNrState = state);
+    // The model loads in the background: ask again for the result.
+    if (_aiNr > 0 && state == 'loading') {
+      for (var i = 0; i < 20 && mounted && _aiNr > 0; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 500));
+        final st = '${(await _engine.aiNrStatus())['state'] ?? ''}';
+        if (st != 'loading') {
+          if (mounted) setState(() => _aiNrState = st);
+          if (st.startsWith('error')) _toast('AI noise reduction: ${st.substring(7)}');
+          break;
+        }
+      }
+    } else if (state.startsWith('error')) {
+      _toast('AI noise reduction: ${state.substring(7)}');
+    }
   }
 
   // After a Dark sweep: its noise table replaces this phone's, its hot pixels
@@ -1737,6 +1771,16 @@ class _CameraScreenState extends State<CameraScreen> with SingleTickerProviderSt
       _overloadWarned = true;
       _toast('${_fps.round()} fps can\'t be sustained with these settings: frames are dropping. '
         'Lower the frame rate or turn off HQ / noise reduction.');
+    }
+    if (s.aiNrActive) {
+      final now = DateTime.now();
+      if (now.difference(_aiNrSampled).inMilliseconds >= 2000) {
+        final used = s.aiNrUsed - _aiNrPrevUsed, late = s.aiNrLate - _aiNrPrevLate;
+        _aiNrLateShare = used + late > 0 ? late / (used + late) : 0;
+        _aiNrPrevUsed = s.aiNrUsed;
+        _aiNrPrevLate = s.aiNrLate;
+        _aiNrSampled = now;
+      }
     }
     setState(() {
       _status = s;
@@ -2113,6 +2157,14 @@ class _CameraScreenState extends State<CameraScreen> with SingleTickerProviderSt
             setState(() => _calibratedNoise = val);
             _applySensorProfile();
           },
+          aiNr: _aiNr,
+          aiNrState: _aiNrState,
+          onAiNrChanged: kDevTools
+              ? (val) {
+                  setState(() => _aiNr = val);
+                  _applyAiNr();
+                }
+              : null,
           gpuGuard: _gpuGuard,
           onGpuGuardChanged: (val) {
             setState(() => _gpuGuard = val);
@@ -2688,6 +2740,12 @@ class _CameraScreenState extends State<CameraScreen> with SingleTickerProviderSt
                         // Hardware / thermal warning
                         // Level 1 (forecast >= 0.8) only stops paused stages from coming back,
                         // so it shows nothing; the badge appears once processing is stepped down.
+                        // AI noise reduction (developer beta): amber when the AI chip misses frames.
+                        if (s?.aiNrActive ?? false) ...[
+                          _badge(_aiNrLateShare > 0.2 ? 'AI NR ${(100 * (1 - _aiNrLateShare)).round()}%' : 'AI NR',
+                              _aiNrLateShare > 0.2 ? Colors.orangeAccent : Colors.tealAccent),
+                          const SizedBox(width: 6),
+                        ],
                         if (heat >= 2) ...[
                           _badge(const ['', '', 'HOT', 'VERY HOT'][heat.clamp(0, 3)],
                               heat >= 3 ? Colors.redAccent : Colors.orangeAccent),

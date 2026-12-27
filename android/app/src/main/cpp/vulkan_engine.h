@@ -61,6 +61,8 @@ struct FrameInput {
     const int32_t* defects = nullptr; // static hot-pixel map: sorted raw (x, y) pairs (sensor_calib.h prepareDefects)
     size_t defectCount = 0;
     FrameParams params{};
+    int64_t timestampNs = 0;        // sensor timestamp; returned for the frame actually rendered (AI NR delays it)
+    float aiNoiseS = 0, aiNoiseO = 0; // calibrated (true) noise S, O of this frame, for AI noise reduction
 };
 
 // Owns all GPU work. Threading contract:
@@ -70,7 +72,9 @@ struct FrameInput {
 //   initialize()/release()                   — control thread, while no frames are flowing
 class VulkanEngine {
 public:
-    static constexpr int kRingSize = 3;
+    // 4 slots: with AI noise reduction a frame's slot is in use from its upload until
+    // its render two frames later (kAiDelay); without it the 4th slot only costs memory.
+    static constexpr int kRingSize = 4;
 
     VulkanEngine() = default;
     ~VulkanEngine() { release(); }
@@ -84,7 +88,37 @@ public:
     // the render pass also writes P010 into a per-slot buffer; the slot index is
     // returned there and stays reserved until releaseEncoderFrame(slot).
     // Returns false if the frame was dropped (GPU or encoder too far behind).
-    bool processFrame(const FrameInput& in, int* encoderSlot);
+    // With AI noise reduction the frame rendered (and handed to the encoder) is the
+    // one uploaded kAiDelay calls earlier: `renderedTimestampNs` returns its
+    // timestamp, and the first kAiDelay frames after switching it on render nothing
+    // (encoderSlot = -1, still a success).
+    bool processFrame(const FrameInput& in, int* encoderSlot, int64_t* renderedTimestampNs = nullptr);
+
+    // --- AI noise reduction (0.34.0, developer beta) ------------------------
+    // The model runs on the NPU on its own thread (Kotlin LiteRT, AiNr.kt), so a
+    // frame is split: upload + unpack + HQ + ai_pack now, and kAiDelay frames
+    // later ai_apply (if the NPU result arrived) + align + clean + render. A late
+    // result means that frame takes the normal noise reduction. Switching on/off
+    // waits for the GPU (one frame) and is refused while recording.
+    struct AiNrModel {
+        int width = 0, height = 0;           // model input = quad size (16:9: 2000x1128)
+        float inScale = 1, inZeroPoint = 0;  // int8 input quantisation
+        float outScale = 1, outZeroPoint = 0;
+        float grainScale = 6, hpMax = 24, zMax = 255;
+    };
+    static constexpr int kAiDelay = 2;
+    // Control thread. strength 0 = off; workerReady = the NPU model is loaded.
+    void setAiNr(float strength, const AiNrModel& model, bool workerReady);
+    // Worker thread: next slot whose model input is ready (waits for its GPU work), or -1
+    // (timeout / AI off). `generation` changes whenever the buffers are reallocated.
+    // A slot returned here is the worker's until aiJobDone().
+    int aiNextJob(int timeoutMs, uint64_t* frameId, uint64_t* generation);
+    // Model input (which = 0) / output (1) of a slot: host-visible, NHWC int8 [1, H, W, 4].
+    void* aiBuffer(int slot, int which, size_t* bytes);
+    void aiJobDone(int slot, uint64_t frameId, double ms, bool ok);
+    struct AiStats { bool active = false; uint64_t used = 0, late = 0, done = 0; double lastMs = 0; };
+    AiStats aiStats() const;
+    void aiStopWorker(); // aiNextJob returns -1 from now on (engine shutting down)
 
     // Camera frame interval; used to keep optional GPU passes within budget.
     void setFrameBudgetMs(double ms);
@@ -197,6 +231,18 @@ private:
         bool npuPendingFence = false;
         bool vfReadbackPending = false;
         bool encoderHold = false; // guarded by encoderMutex_
+        // AI noise reduction (allocated only while it is on).
+        Image aiQuad, aiGreen;   // this frame's quad / HQ detail, kept until its delayed render
+        Buffer aiIn, aiOut;      // model input / output (host-visible)
+        VkDescriptorSet aiPackSet = VK_NULL_HANDLE, aiApplySet = VK_NULL_HANDLE;
+        VkDescriptorSet aiCleanSets[2] = {}; // cleanSets reading aiDenImage_
+        FrameParams aiParams{};  // the frame's parameters (render runs kAiDelay frames later)
+        int64_t timestampNs = 0;
+        float aiS = 0, aiO = 0;
+        uint64_t aiFrameId = 0;
+        uint64_t aiReady = 0;    // = aiFrameId once the NPU output is in aiOut (guarded by aiMutex_)
+        bool aiPacked = false;   // camera thread: the model input of this frame was written
+        VkFence renderFence = VK_NULL_HANDLE; // fence of the submission that wrote p010 (AI: a later slot's)
         bool timed = false;       // timestamp queries were written for this slot's last frame
     };
     struct Geometry {
@@ -237,6 +283,11 @@ private:
     bool createSwapchain();
     void destroySwapchain();
     void presentCpuFallback(Slot& s);
+    bool processFrameAi(const FrameInput& in, const Geometry& g, int idx, int* encoderSlot, int64_t* renderedTs,
+                        std::chrono::steady_clock::time_point t0, std::chrono::steady_clock::time_point tWait);
+    bool switchAiMode(bool on);
+    void destroyAiResources();
+    bool aiModelFits(const Geometry& g) const;
 
     VkInstance instance_ = VK_NULL_HANDLE;
     VkPhysicalDevice physical_ = VK_NULL_HANDLE;
@@ -297,6 +348,24 @@ private:
     VkSampler sampler_ = VK_NULL_HANDLE;
 
     Slot slots_[kRingSize];
+    // AI noise reduction state.
+    VkPipelineLayout aiPackPipeLayout_ = VK_NULL_HANDLE, aiApplyPipeLayout_ = VK_NULL_HANDLE;
+    VkPipeline aiPackPipe_ = VK_NULL_HANDLE, aiApplyPipe_ = VK_NULL_HANDLE;
+    Image aiDenImage_;                 // denoised quad of the frame being rendered (clean.comp input)
+    bool aiActive_ = false;            // camera thread: the split pipeline is running
+    std::deque<int> aiPending_;        // camera thread: slots uploaded but not rendered yet
+    uint64_t aiFrameCounter_ = 0;
+    mutable std::mutex aiMutex_;       // aiJobs_, aiModel_, aiBusySlot_, aiAccepting_, Slot::aiFrameId / aiReady
+    std::condition_variable aiCv_;
+    std::deque<std::pair<int, uint64_t>> aiJobs_;
+    AiNrModel aiModel_;
+    std::atomic<float> aiStrength_{0.0f};
+    std::atomic<bool> aiWorkerReady_{false};
+    bool aiAccepting_ = false, aiStop_ = false;
+    int aiBusySlot_ = -1;              // slot whose buffers the worker is reading / writing
+    uint64_t aiGeneration_ = 0;
+    std::atomic<uint64_t> aiUsed_{0}, aiLate_{0}, aiDone_{0};
+    std::atomic<double> aiLastMs_{0.0};
     Image quadImage_, cleanImage_, historyImage_, vfImage_; // clean/history: temporal NR ping-pong pair
     int pingParity_ = 0;
     std::string deviceName_;

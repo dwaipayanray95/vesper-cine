@@ -250,6 +250,9 @@ class MainActivity : FlutterActivity() {
                         runOnUiThread { result.success(payload) }
                     }
                 }
+                // AI noise reduction (0.34.0, developer beta): strength 0 = off.
+                "aiNr" -> result.success(AiNr.set(this, (call.argument<Double>("strength") ?: 0.0).toFloat()))
+                "aiNrStatus" -> result.success(AiNr.status())
                 "encoderInfo" -> result.success(encoderInfo())
                 "encoderCheck" -> result.success(encoderCheck(call.argument<List<Int>>("fps") ?: listOf(24, 30, 48, 60)))
                 "deviceInfo" -> {
@@ -602,6 +605,7 @@ class MainActivity : FlutterActivity() {
             btRouted = false
         }
         releaseTexture()
+        AiNr.stop()
         super.onDestroy()
     }
 }

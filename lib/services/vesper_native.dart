@@ -130,6 +130,10 @@ class EngineStatus {
   final String calSweepError;
   final String calSweepStage; // e.g. "ISO 400 · 1/1000 s"
   final int npuLate; // frames where NPU result was late and GPU clean ran instead
+  // AI noise reduction (0.34.0): split pipeline running, NPU results used / late (counts since launch), last NPU time.
+  final bool aiNrActive;
+  final int aiNrUsed, aiNrLate;
+  final double aiNrMs;
 
   EngineStatus.fromJson(Map<String, dynamic> j)
     : streaming = j['streaming'] as bool,
@@ -172,7 +176,11 @@ class EngineStatus {
       calSweepResult = (j['calSweepResult'] as String?) ?? '',
       calSweepError = (j['calSweepError'] as String?) ?? '',
       calSweepStage = (j['calSweepStage'] as String?) ?? '',
-      npuLate = (j['npuLate'] as int?) ?? 0;
+      npuLate = (j['npuLate'] as int?) ?? 0,
+      aiNrActive = (j['aiNr'] as Map?)?['active'] == true,
+      aiNrUsed = ((j['aiNr'] as Map?)?['used'] as int?) ?? 0,
+      aiNrLate = ((j['aiNr'] as Map?)?['late'] as int?) ?? 0,
+      aiNrMs = (((j['aiNr'] as Map?)?['ms'] as num?) ?? 0).toDouble();
 }
 
 /// Luma scopes of the recorded Apple Log signal (see vesper_get_scopes).
@@ -341,6 +349,7 @@ class VesperNative {
   late final void Function(int, Pointer<Float>, Pointer<Float>) _setColorProfile;
   late final void Function(int, Pointer<Float>, Pointer<Float>, int, Pointer<Int32>) _setSensorProfile;
   late final void Function(int, Pointer<Float>, Pointer<Float>) _setShotNoiseProfile;
+  late final void Function(int, Pointer<Float>, Pointer<Float>) _setAiShotNoiseProfile;
   late final void Function(double) _setRecordingQuality;
   late final void Function(int) _setAudioDevice;
   late final void Function(int) _setAudioMonitor;
@@ -486,6 +495,10 @@ class VesperNative {
         Void Function(Int32, Pointer<Float>, Pointer<Float>),
         void Function(int, Pointer<Float>, Pointer<Float>)
       >('vesper_set_shot_noise_profile');
+      _setAiShotNoiseProfile = _lib.lookupFunction<
+        Void Function(Int32, Pointer<Float>, Pointer<Float>),
+        void Function(int, Pointer<Float>, Pointer<Float>)
+      >('vesper_set_ai_shot_noise_profile');
       _setRecordingQuality =
           _lib.lookupFunction<Void Function(Double), void Function(double)>('vesper_set_recording_quality');
       _useColorProfile = _lib.lookupFunction<Void Function(Int32), void Function(int)>('vesper_use_color_profile');
@@ -1047,7 +1060,33 @@ class VesperNative {
   }
 
   /// Shot-noise (S) correction factors per ISO of the sensor profile; empty clears.
-  void setShotNoiseProfile(List<double> isos, List<double> factors) {
+  void setShotNoiseProfile(List<double> isos, List<double> factors) => _sendNoiseTable(_setShotNoiseProfile, isos, factors);
+
+  /// The same table for AI noise reduction, sent whatever NR Character is set (the model needs the true noise).
+  void setAiShotNoiseProfile(List<double> isos, List<double> factors) => _sendNoiseTable(_setAiShotNoiseProfile, isos, factors);
+
+  /// AI noise reduction (developer beta, 0.34.0): strength 0..1, 0 = off. The Kotlin
+  /// worker loads the model for the AI chip; the engine switches between takes.
+  /// Returns {available, state, strength, model}.
+  Future<Map<String, dynamic>> setAiNr(double strength) async {
+    try {
+      final raw = await _channel.invokeMapMethod<String, Object?>('aiNr', {'strength': strength});
+      return raw == null ? const {} : Map<String, dynamic>.from(raw);
+    } catch (e) {
+      return {'available': false, 'state': 'error: $e'};
+    }
+  }
+
+  Future<Map<String, dynamic>> aiNrStatus() async {
+    try {
+      final raw = await _channel.invokeMapMethod<String, Object?>('aiNrStatus');
+      return raw == null ? const {} : Map<String, dynamic>.from(raw);
+    } catch (e) {
+      return {'available': false, 'state': 'error: $e'};
+    }
+  }
+
+  void _sendNoiseTable(void Function(int, Pointer<Float>, Pointer<Float>) fn, List<double> isos, List<double> factors) {
     if (!_loaded) return;
     final n = isos.length < factors.length ? isos.length : factors.length;
     final pi = calloc<Float>(n + 1), pf = calloc<Float>(n + 1);
@@ -1056,7 +1095,7 @@ class VesperNative {
         pi[i] = isos[i];
         pf[i] = factors[i];
       }
-      _setShotNoiseProfile(n, pi, pf);
+      fn(n, pi, pf);
     } finally {
       calloc.free(pi);
       calloc.free(pf);
