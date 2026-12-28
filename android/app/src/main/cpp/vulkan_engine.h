@@ -108,6 +108,8 @@ public:
     };
     // 3 since 0.35.1: at 2, 10-35 % of the NPU results were late on the phone (28 Dec).
     static constexpr int kAiDelay = 3;
+    // Camera thread: longest wait for an NPU result the worker is still computing.
+    static constexpr int kAiLateWaitMs = 15;
     // Control thread. strength 0 = off; workerReady = the NPU model is loaded.
     void setAiNr(float strength, const AiNrModel& model, bool workerReady);
     // Worker thread: next slot whose model input is ready (waits for its GPU work), or -1

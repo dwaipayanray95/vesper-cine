@@ -996,6 +996,47 @@ int main() {
         std::printf("  AI NR, grey noise (Y std): zero-grain model %.2f, blur model %.2f\n", stdZero, stdBlur);
         check(stdZero > 0 && stdBlur > 0 && stdBlur < 0.6 * stdZero, "AI NR: removing the model's grain lowers the noise", stdBlur,
               0.6 * stdZero);
+        {
+            // 0.35.3: a very dark scene whose noise dips below black. The AI path must keep
+            // the camera's average colour (0.35.1 cut the below-black values: dark areas
+            // turned blue on the phone). Mean Y / Cb / Cr of the AI output vs the normal path.
+            struct Dark : Scene {
+                Vec3 at(int, int) const override { return {0.004f / 2.0f, 0.004f, 0.004f / 1.25f}; }
+            };
+            std::vector<std::vector<uint8_t>> darks;
+            for (int k = 0; k < kFrames; ++k) darks.push_back(makeNoisyRaw10(Dark(), 400 + k));
+            FrameParams dp = baseParams(0);
+            dp.exposure[0] = 64.0f; dp.exposure[3] = std::log2(64.0f / 0.18f); // lift the shadows into view
+            dp.camToRec2020[0] = dp.camToRec2020[5] = dp.camToRec2020[10] = 64.0f;
+            std::swap(pans, darks);
+            std::vector<std::vector<uint16_t>> normal, blur;
+            ok = normalRun(dp, normal) && ok;
+            workerMode = 1;
+            int e3 = 0;
+            ok = aiRun(dp, true, blur, e3) && ok;
+            std::swap(pans, darks);
+            auto means = [](const std::vector<uint16_t>& f) {
+                double y = 0, cb = 0, cr = 0;
+                const int x0 = OUT_W / 8, x1 = OUT_W * 7 / 8, y0 = OUT_H / 8, y1 = OUT_H * 7 / 8;
+                for (int yy = y0; yy < y1; ++yy)
+                    for (int x = x0; x < x1; ++x) {
+                        y += f[yy * OUT_W + x] >> 6;
+                        cb += f[OUT_W * OUT_H + (yy / 2) * OUT_W + (x / 2) * 2] >> 6;
+                        cr += f[OUT_W * OUT_H + (yy / 2) * OUT_W + (x / 2) * 2 + 1] >> 6;
+                    }
+                const double n = double(x1 - x0) * (y1 - y0);
+                return std::array<double, 3>{y / n, cb / n, cr / n};
+            };
+            if (!normal.empty() && !blur.empty()) {
+                auto a = means(normal.back()), b = means(blur.back());
+                double dmax = std::max({std::fabs(a[0] - b[0]), std::fabs(a[1] - b[1]), std::fabs(a[2] - b[2])});
+                std::printf("  AI NR on a very dark scene: mean Y/Cb/Cr normal %.1f/%.1f/%.1f, AI %.1f/%.1f/%.1f\n",
+                            a[0], a[1], a[2], b[0], b[1], b[2]);
+                check(dmax <= 1.5, "AI NR keeps the average colour of very dark areas (<= 1.5 codes)", dmax, 1.5);
+            } else {
+                check(false, "AI NR dark scene frames", 0, 1);
+            }
+        }
         workerStop = true;
         worker.join();
         check(ok, "AI NR frames run", ok, 1);

@@ -2085,9 +2085,12 @@ int VulkanEngine::aiNextJob(int timeoutMs, uint64_t* frameId, uint64_t* generati
     for (;;) {
         if (!aiCv_.wait_until(lk, deadline, [&] { return aiStop_ || (aiAccepting_ && !aiJobs_.empty()); })) return -1;
         if (aiStop_ || !aiAccepting_) return -1;
-        // Fallen behind: only the newest frame can still be on time.
-        auto job = aiJobs_.back();
-        aiJobs_.clear();
+        // Oldest first (0.35.3): after one slow frame the worker catches up instead of
+        // skipping the frames waiting behind it (0.35.1 skipped them: late results came
+        // in bursts of 3 and the grain popped back for ~0.12 s). Frames already shown
+        // are retired (aiFrameId = 0) and dropped below.
+        auto job = aiJobs_.front();
+        aiJobs_.pop_front();
         Slot& s = slots_[job.first];
         // Wait for the frame's GPU work (polling: the camera thread may reset this
         // fence once the slot is reused, so never block in vkWaitForFences here).
@@ -2108,8 +2111,8 @@ int VulkanEngine::aiNextJob(int timeoutMs, uint64_t* frameId, uint64_t* generati
             }
             if (r != VK_NOT_READY) break;
             if (Clock::now() > deadline) {
-                // GPU still busy: keep the job for the next call unless a newer frame came in.
-                if (aiJobs_.empty()) aiJobs_.push_back(job);
+                // GPU still busy: keep the job (it stays first in line) for the next call.
+                aiJobs_.push_front(job);
                 return -1;
             }
             lk.unlock();
@@ -2291,9 +2294,15 @@ bool VulkanEngine::processFrameAi(const FrameInput& in, const Geometry& g, int i
     if (m >= 0) {
         Slot& ms = slots_[m];
         {
-            std::lock_guard<std::mutex> lk(aiMutex_);
+            std::unique_lock<std::mutex> lk(aiMutex_);
+            if (!gpuOnly && ms.aiPacked && ms.aiFrameId != 0 && ms.aiReady != ms.aiFrameId && aiBusySlot_ == m) {
+                // The NPU is on exactly this frame right now: a short wait usually saves it.
+                aiCv_.wait_for(lk, std::chrono::milliseconds(kAiLateWaitMs),
+                               [&] { return ms.aiReady == ms.aiFrameId || aiBusySlot_ != m; });
+            }
             useAi = gpuOnly ? ms.aiPacked
                             : ms.aiPacked && ms.aiFrameId != 0 && ms.aiReady == ms.aiFrameId && strength > 0.0f;
+            ms.aiFrameId = 0; // shown: a result that comes now is no use (the worker drops it)
         }
         if (ms.aiPacked && !gpuOnly) ++(useAi ? aiUsed_ : aiLate_);
         FrameParams p = ms.aiParams;

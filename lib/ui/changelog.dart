@@ -7,6 +7,10 @@ class ChangelogEntry {
 }
 
 const changelog = <ChangelogEntry>[
+  ChangelogEntry('0.35.3', [
+    'Developer builds, AI Noise Reduction: no more blue tint in dark areas (it lifted the darkest shadows, blue most)',
+    'AI Noise Reduction: frames where the AI chip was late came in groups of 3 and the grain flashed back for a moment; the chip now catches up instead of skipping frames, so this should be rare',
+  ]),
   ChangelogEntry('0.35.1', [
     'Developer builds, AI Noise Reduction: uses less of the graphics chip, and the AI chip gets more time per frame (the picture now shows 3 frames, ~120 ms, later while it is on), so fewer frames miss the AI result',
     'Fix: switching AI Noise Reduction on or off no longer leaves HQ and alignment paused',
