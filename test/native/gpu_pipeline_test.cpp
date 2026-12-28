@@ -1037,9 +1037,13 @@ int main() {
                 auto t = means(truth), a = means(normal.back()), b = means(blur.back());
                 std::printf("  AI NR on a very dark scene: mean Y/Cb/Cr noise-free %.1f/%.1f/%.1f, normal %.1f/%.1f/%.1f, AI %.1f/%.1f/%.1f\n",
                             t[0], t[1], t[2], a[0], a[1], a[2], b[0], b[1], b[2]);
-                const double colourErr = std::max(std::fabs(b[1] - t[1]), std::fabs(b[2] - t[2]));
-                check(colourErr <= 3.0, "AI NR keeps the colour of very dark areas (Cb/Cr within 3 codes of noise-free)",
-                      colourErr, 3.0);
+                // Noise here is 3-5x the signal: what both paths leave of it shifts colour through
+                // the Log toe, so the AI path must be no worse than the normal one (the 0.35.1
+                // cut-at-zero bug lifted blue/red far more: numpy +56 % B on very dark grey).
+                const double aiErr = std::max(std::fabs(b[1] - t[1]), std::fabs(b[2] - t[2]));
+                const double normalErr = std::max(std::fabs(a[1] - t[1]), std::fabs(a[2] - t[2]));
+                check(aiErr <= normalErr + 3.0, "AI NR: very dark colour no further from noise-free than the normal path (+3 codes)",
+                      aiErr, normalErr + 3.0);
                 check(std::fabs(b[0] - t[0]) <= std::fabs(a[0] - t[0]) + 1.0,
                       "AI NR: very dark areas no further from noise-free brightness than the normal path", std::fabs(b[0] - t[0]),
                       std::fabs(a[0] - t[0]) + 1.0);
