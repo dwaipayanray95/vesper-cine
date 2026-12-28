@@ -15,6 +15,8 @@
 #include "shaders/npu_unpack_spv.h"
 #include "shaders/ai_pack_spv.h"
 #include "shaders/ai_apply_spv.h"
+#include "shaders/ai_corr_spv.h"
+#include "shaders/ai_fix_spv.h"
 #include <android/hardware_buffer.h>
 
 #include <algorithm>
@@ -260,6 +262,8 @@ bool VulkanEngine::createPipelines() {
                     VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, npuUnpackLayout_)) return false;
     if (!layoutFor({VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
                     VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER}, aiApplyLayout_)) return false;
+    if (!layoutFor({VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                    VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER}, aiFixLayout_)) return false;
     {
         // HQ oversampling needs an R16F image that is both writable and linearly filterable.
         const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
@@ -283,15 +287,15 @@ bool VulkanEngine::createPipelines() {
     }
 
     VkDescriptorPoolSize sizes[] = {
-        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 20 * kRingSize},
+        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 24 * kRingSize},
         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 16 * kRingSize},
-        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 48 * kRingSize},
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 10 * kRingSize},
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 52 * kRingSize},
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 14 * kRingSize},
     };
     VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     // unpack + green, render/clean/align/npuClean per parity, npuPack/npuUnpack per buffer,
-    // AI: pack + apply, clean per parity.
-    dpi.maxSets = 18 * kRingSize;
+    // AI: pack + apply + fix, clean per parity.
+    dpi.maxSets = 20 * kRingSize;
     dpi.poolSizeCount = 4;
     dpi.pPoolSizes = sizes;
     if (vkCreateDescriptorPool(device_, &dpi, nullptr, &descPool_) != VK_SUCCESS) return false;
@@ -326,6 +330,8 @@ bool VulkanEngine::createPipelines() {
         ai.pSetLayouts = &cleanLayout_;
         for (int par = 0; par < 2; ++par)
             if (vkAllocateDescriptorSets(device_, &ai, &s.aiCleanSets[par]) != VK_SUCCESS) return false;
+        ai.pSetLayouts = &aiFixLayout_;
+        if (vkAllocateDescriptorSets(device_, &ai, &s.aiFixSet) != VK_SUCCESS) return false;
     }
 
     VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
@@ -377,7 +383,9 @@ bool VulkanEngine::createPipelines() {
            makePipe(kNpu_packSpv, sizeof(kNpu_packSpv), npuPackLayout_, npuPackPipeLayout_, npuPackPipe_, sizeof(int32_t)) &&
            makePipe(kNpu_unpackSpv, sizeof(kNpu_unpackSpv), npuUnpackLayout_, npuUnpackPipeLayout_, npuUnpackPipe_, sizeof(int32_t)) &&
            makePipe(kAi_packSpv, sizeof(kAi_packSpv), npuPackLayout_, aiPackPipeLayout_, aiPackPipe_, 12 * sizeof(float)) &&
-           makePipe(kAi_applySpv, sizeof(kAi_applySpv), aiApplyLayout_, aiApplyPipeLayout_, aiApplyPipe_, 12 * sizeof(float));
+           makePipe(kAi_applySpv, sizeof(kAi_applySpv), aiApplyLayout_, aiApplyPipeLayout_, aiApplyPipe_, 12 * sizeof(float)) &&
+           makePipe(kAi_corrSpv, sizeof(kAi_corrSpv), aiFixLayout_, aiFixPipeLayout_, aiCorrPipe_, 12 * sizeof(float)) &&
+           makePipe(kAi_fixSpv, sizeof(kAi_fixSpv), aiFixLayout_, aiFixPipeLayout_, aiFixPipe_, 12 * sizeof(float));
 }
 
 void VulkanEngine::release() {
@@ -411,16 +419,17 @@ void VulkanEngine::release() {
     if (cleanPipe_) vkDestroyPipeline(device_, cleanPipe_, nullptr);
     if (alignPipe_) vkDestroyPipeline(device_, alignPipe_, nullptr);
     if (greenPipe_) vkDestroyPipeline(device_, greenPipe_, nullptr);
-    for (VkPipeline* p : {&aiPackPipe_, &aiApplyPipe_}) {
+    for (VkPipeline* p : {&aiPackPipe_, &aiApplyPipe_, &aiCorrPipe_, &aiFixPipe_}) {
         if (*p) vkDestroyPipeline(device_, *p, nullptr);
         *p = VK_NULL_HANDLE;
     }
-    for (VkPipelineLayout* l : {&aiPackPipeLayout_, &aiApplyPipeLayout_}) {
+    for (VkPipelineLayout* l : {&aiPackPipeLayout_, &aiApplyPipeLayout_, &aiFixPipeLayout_}) {
         if (*l) vkDestroyPipelineLayout(device_, *l, nullptr);
         *l = VK_NULL_HANDLE;
     }
     if (aiApplyLayout_) vkDestroyDescriptorSetLayout(device_, aiApplyLayout_, nullptr);
-    aiApplyLayout_ = VK_NULL_HANDLE;
+    if (aiFixLayout_) vkDestroyDescriptorSetLayout(device_, aiFixLayout_, nullptr);
+    aiApplyLayout_ = aiFixLayout_ = VK_NULL_HANDLE;
     if (npuPackPipe_) vkDestroyPipeline(device_, npuPackPipe_, nullptr);
     if (npuUnpackPipe_) vkDestroyPipeline(device_, npuUnpackPipe_, nullptr);
     if (npuPackPipeLayout_) vkDestroyPipelineLayout(device_, npuPackPipeLayout_, nullptr);
@@ -1264,6 +1273,21 @@ void VulkanEngine::writeDescriptors(Slot& s, int par) {
     aw[11].pImageInfo = &aiDen;
     aw[12].pBufferInfo = &aiIn;
     vkUpdateDescriptorSets(device_, 13, aw, 0, nullptr);
+    VkDescriptorImageInfo aiCorrStorage{VK_NULL_HANDLE, aiCorrImage_.view, VK_IMAGE_LAYOUT_GENERAL};
+    VkDescriptorImageInfo aiCorrSampled{sampler_, aiCorrImage_.view, VK_IMAGE_LAYOUT_GENERAL};
+    VkWriteDescriptorSet fw[5] = {
+        w(s.aiFixSet, 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER),
+        w(s.aiFixSet, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+        w(s.aiFixSet, 2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+        w(s.aiFixSet, 3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+        w(s.aiFixSet, 4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+    };
+    fw[0].pBufferInfo = &params;
+    fw[1].pImageInfo = &quadStorage;
+    fw[2].pImageInfo = &aiDen;
+    fw[3].pImageInfo = &aiCorrStorage;
+    fw[4].pImageInfo = &aiCorrSampled;
+    vkUpdateDescriptorSets(device_, 5, fw, 0, nullptr);
 }
 
 // ---------------------------------------------------------------------------
@@ -2166,6 +2190,7 @@ void VulkanEngine::destroyAiResources() {
         s.renderFence = VK_NULL_HANDLE;
     }
     destroyImage(aiDenImage_);
+    destroyImage(aiCorrImage_);
     aiPending_.clear();
     aiActive_ = false;
 }
@@ -2192,7 +2217,9 @@ bool VulkanEngine::switchAiMode(bool on) {
     }
     const uint32_t qw = static_cast<uint32_t>(geom_.rawW / 2), qh = static_cast<uint32_t>(geom_.rawH / 2);
     const VkDeviceSize tensorBytes = static_cast<VkDeviceSize>(qw) * qh * 4; // NHWC int8, 4 channels
-    bool ok = createImage(qw, qh, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT, aiDenImage_);
+    bool ok = createImage(qw, qh, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT, aiDenImage_) &&
+              createImage((qw + 3) / 4, (qh + 3) / 4, VK_FORMAT_R16G16B16A16_SFLOAT,
+                          VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, aiCorrImage_);
     for (auto& s : slots_) {
         ok = ok &&
              createImage(qw, qh, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, s.aiQuad) &&
@@ -2215,6 +2242,7 @@ bool VulkanEngine::switchAiMode(bool on) {
     vkBeginCommandBuffer(cb, &bi);
     std::vector<VkImageMemoryBarrier> bars;
     bars.push_back(imageBarrier(aiDenImage_.image, 0, VK_ACCESS_SHADER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL));
+    bars.push_back(imageBarrier(aiCorrImage_.image, 0, VK_ACCESS_SHADER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL));
     for (auto& s : slots_) {
         bars.push_back(imageBarrier(s.aiQuad.image, 0, VK_ACCESS_SHADER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL));
         bars.push_back(imageBarrier(s.aiGreen.image, 0, VK_ACCESS_SHADER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL));
@@ -2402,6 +2430,16 @@ bool VulkanEngine::processFrameAi(const FrameInput& in, const Geometry& g, int i
             vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, aiApplyPipe_);
             vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, aiApplyPipeLayout_, 0, 1, &ms.aiApplySet, 0, nullptr);
             vkCmdPushConstants(cb, aiApplyPipeLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+            vkCmdDispatch(cb, (qw + 15) / 16, (qh + 7) / 8, 1);
+            computeBarrier();
+            // Keep the camera's local average: per 4x4 block mean(camera - AI), added back interpolated.
+            const uint32_t bw = (qw + 3) / 4, bh = (qh + 3) / 4;
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, aiCorrPipe_);
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, aiFixPipeLayout_, 0, 1, &ms.aiFixSet, 0, nullptr);
+            vkCmdPushConstants(cb, aiFixPipeLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+            vkCmdDispatch(cb, (bw + 15) / 16, (bh + 7) / 8, 1);
+            computeBarrier();
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, aiFixPipe_);
             vkCmdDispatch(cb, (qw + 15) / 16, (qh + 7) / 8, 1);
             computeBarrier();
         }

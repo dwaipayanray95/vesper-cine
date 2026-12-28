@@ -248,6 +248,7 @@ private:
         Image aiQuad, aiGreen;   // this frame's quad / HQ detail, kept until its delayed render
         Buffer aiIn, aiOut;      // model input / output (host-visible)
         VkDescriptorSet aiPackSet = VK_NULL_HANDLE, aiApplySet = VK_NULL_HANDLE;
+        VkDescriptorSet aiFixSet = VK_NULL_HANDLE; // ai_corr + ai_fix (colour-average correction)
         VkDescriptorSet aiCleanSets[2] = {}; // cleanSets reading aiDenImage_
         FrameParams aiParams{};  // the frame's parameters (render runs kAiDelay frames later)
         int64_t timestampNs = 0;
@@ -363,7 +364,10 @@ private:
     Slot slots_[kRingSize];
     // AI noise reduction state.
     VkPipelineLayout aiPackPipeLayout_ = VK_NULL_HANDLE, aiApplyPipeLayout_ = VK_NULL_HANDLE;
-    VkDescriptorSetLayout aiApplyLayout_ = VK_NULL_HANDLE;
+    VkDescriptorSetLayout aiApplyLayout_ = VK_NULL_HANDLE, aiFixLayout_ = VK_NULL_HANDLE;
+    VkPipelineLayout aiFixPipeLayout_ = VK_NULL_HANDLE;
+    VkPipeline aiCorrPipe_ = VK_NULL_HANDLE, aiFixPipe_ = VK_NULL_HANDLE;
+    Image aiCorrImage_; // per 4x4 block: mean(camera - AI), see ai_corr.comp
     VkPipeline aiPackPipe_ = VK_NULL_HANDLE, aiApplyPipe_ = VK_NULL_HANDLE;
     Image aiDenImage_;                 // denoised quad of the frame being rendered (clean.comp input)
     bool aiActive_ = false;            // camera thread: the split pipeline is running

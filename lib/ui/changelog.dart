@@ -7,6 +7,9 @@ class ChangelogEntry {
 }
 
 const changelog = <ChangelogEntry>[
+  ChangelogEntry('0.35.6', [
+    'Developer builds, AI Noise Reduction: the colour fix of 0.35.5 overloaded the graphics chip (frames dropped, other processing switched off). It is now done a much cheaper way with the same result',
+  ]),
   ChangelogEntry('0.35.3', [
     'Developer builds, AI Noise Reduction: no more blue tint in dark areas (it lifted the darkest shadows, blue most)',
     'AI Noise Reduction: frames where the AI chip was late came in groups of 3 and the grain flashed back for a moment; the chip now catches up instead of skipping frames, so this should be rare',

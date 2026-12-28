@@ -1,0 +1,34 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// AI noise reduction, step 3 (0.35.6): per 4x4 block, the mean of (camera - AI). The
+// Anscombe step needs x >= 0, and cutting the below-black noise of dark pixels lifted
+// them (blue most, it has the most gain under room light: B +56 % on very dark grey at
+// ISO 3200). ai_fix adds this back, smoothly interpolated, so the AI picture keeps the
+// camera's local average. (0.35.5 did it with a 5x5 average per pixel: far too slow on
+// the phone, GPU 30 -> 43-56 ms.)
+layout(local_size_x = 16, local_size_y = 8) in;
+
+#include "frame_params.glsl"
+
+layout(set = 0, binding = 1, rgba16f) uniform readonly image2D quadIn;
+layout(set = 0, binding = 2, rgba16f) uniform readonly image2D aiDen;
+layout(set = 0, binding = 3, rgba16f) uniform writeonly image2D aiCorr;
+
+void main() {
+    ivec2 b = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = P.quadInfo.xy;
+    ivec2 bsize = (size + 3) / 4;
+    if (b.x >= bsize.x || b.y >= bsize.y) return;
+    vec3 sum = vec3(0.0);
+    float n = 0.0;
+    for (int dy = 0; dy < 4; ++dy)
+        for (int dx = 0; dx < 4; ++dx) {
+            ivec2 p = b * 4 + ivec2(dx, dy);
+            if (p.x >= size.x || p.y >= size.y) continue;
+            vec3 d = imageLoad(quadIn, p).rgb - imageLoad(aiDen, p).rgb;
+            if (any(isnan(d))) continue;
+            sum += d;
+            n += 1.0;
+        }
+    imageStore(aiCorr, b, vec4(n > 0.0 ? sum / n : vec3(0.0), 0.0));
+}

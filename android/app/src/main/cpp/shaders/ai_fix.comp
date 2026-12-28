@@ -1,0 +1,30 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// AI noise reduction, step 4 (0.35.6): out = mix(x, v + correction, strength), the
+// correction (ai_corr, per 4x4 block) bilinearly interpolated. In place on the AI
+// denoised image, which clean.comp reads next. Clipped highlights stay as they are.
+layout(local_size_x = 16, local_size_y = 8) in;
+
+#include "frame_params.glsl"
+
+layout(set = 0, binding = 1, rgba16f) uniform readonly image2D quadIn;
+layout(set = 0, binding = 2, rgba16f) uniform image2D aiDen;
+layout(set = 0, binding = 4) uniform sampler2D aiCorrTex;
+
+#define AI_NO_TILE
+#include "ai_common.glsl"
+
+void main() {
+    ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = P.quadInfo.xy;
+    if (q.x >= size.x || q.y >= size.y) return;
+    vec4 c = imageLoad(quadIn, q);
+    if (c.a > 0.5 || any(isnan(c.rgb))) {
+        imageStore(aiDen, q, c);
+        return;
+    }
+    vec3 v = imageLoad(aiDen, q).rgb;
+    vec2 csize = vec2(textureSize(aiCorrTex, 0));
+    vec3 corr = texture(aiCorrTex, (vec2(q) + 0.5) / 4.0 / csize).rgb;
+    imageStore(aiDen, q, vec4(mix(c.rgb, v + corr, A.so.z), c.a));
+}

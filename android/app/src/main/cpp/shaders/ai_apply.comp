@@ -1,13 +1,10 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
-// AI noise reduction, step 2: the model's 8-bit grain estimate -> a denoised quad
-// image for clean.comp (render keeps reading the original quad for its detail layer).
-// Per channel: v = unbiased inverse Anscombe of (z - grain); texels whose detail hit
-// the model input's clip (read back from ai_pack's 8-bit output) and clipped
-// highlights keep x. Then (0.35.3) v is shifted so its 5x5 average equals the
-// camera's own, unclipped average: the Anscombe step needs x >= 0, and cutting the
-// below-black noise of dark pixels lifted them (blue most, it has the most gain under
-// room light: +15 % at ISO 3200 on dark grey). out = mix(x, v + box(x) - box(v), strength).
+// AI noise reduction, step 2 (per pixel): the model's 8-bit grain estimate -> v, the
+// denoised value (written to the AI denoised image; ai_corr + ai_fix then restore the
+// camera's local average and mix by strength). Per channel: v = unbiased inverse
+// Anscombe of (z - grain). Texels whose detail hit the model input's clip (read back
+// from ai_pack's 8-bit output) and clipped highlights keep x.
 layout(local_size_x = 16, local_size_y = 8) in;
 
 #include "frame_params.glsl"
@@ -25,48 +22,23 @@ vec3 s8x3(uint w) {
     return vec3(v - 256 * ivec3(greaterThanEqual(v, ivec3(128))));
 }
 
-shared vec3 sX[kAiTileH][kAiTileW]; // camera values
-shared vec3 sV[kAiTileH][kAiTileW]; // AI-denoised values (= x where kept)
-
-vec3 denoised(ivec2 p, vec4 c) {
-    if (c.a > 0.5 || any(isnan(c.rgb))) return c.rgb;
-    vec3 a, b;
-    aiChannelAB(c.a, a, b);
-    vec3 z = aiGat(c.rgb, a, b);
-    uint idx = uint(p.y * P.quadInfo.x + p.x);
-    vec3 hp = (s8x3(aiIn.words[idx]) - A.quant.y) * A.quant.x;
-    vec3 grain = (s8x3(aiOut.words[idx]) - A.quant.w) * A.quant.z * A.model.x;
-    vec3 v = aiGatInverse(z - grain, a, b);
-    vec3 keep = step(vec3(A.model.y - A.quant.x), abs(hp)); // 1 where the model input was clipped
-    return mix(v, c.rgb, keep);
-}
-
 void main() {
     ivec2 size = P.quadInfo.xy;
-    ivec2 origin = ivec2(gl_WorkGroupID.xy) * ivec2(kAiWgX, kAiWgY) - kAiApron;
-    for (uint i = gl_LocalInvocationIndex; i < uint(kAiTileW * kAiTileH); i += uint(kAiWgX * kAiWgY)) {
-        ivec2 t = ivec2(int(i) % kAiTileW, int(i) / kAiTileW);
-        ivec2 p = clamp(origin + t, ivec2(0), size - 1); // edge replication
-        vec4 c = imageLoad(quadIn, p);
-        vec3 x = any(isnan(c.rgb)) ? vec3(0.0) : c.rgb;
-        sX[t.y][t.x] = x;
-        sV[t.y][t.x] = any(isnan(c.rgb)) ? vec3(0.0) : denoised(p, c);
-    }
-    barrier();
     ivec2 q = ivec2(gl_GlobalInvocationID.xy);
     if (q.x >= size.x || q.y >= size.y) return;
-    ivec2 l = ivec2(gl_LocalInvocationID.xy) + kAiApron;
     vec4 c = imageLoad(quadIn, q);
     if (c.a > 0.5 || any(isnan(c.rgb))) {
         imageStore(quadOut, q, c);
         return;
     }
-    vec3 bx = vec3(0.0), bv = vec3(0.0);
-    for (int dy = -2; dy <= 2; ++dy)
-        for (int dx = -2; dx <= 2; ++dx) {
-            bx += sX[l.y + dy][l.x + dx];
-            bv += sV[l.y + dy][l.x + dx];
-        }
-    vec3 v = sV[l.y][l.x] + (bx - bv) / 25.0;
-    imageStore(quadOut, q, vec4(mix(c.rgb, v, A.so.z), c.a));
+    vec3 a, b;
+    aiChannelAB(c.a, a, b);
+    vec3 z = aiGat(c.rgb, a, b);
+    uint idx = uint(q.y * size.x + q.x);
+    vec3 hp = (s8x3(aiIn.words[idx]) - A.quant.y) * A.quant.x;
+    vec3 grain = (s8x3(aiOut.words[idx]) - A.quant.w) * A.quant.z * A.model.x;
+    vec3 den = aiGatInverse(z - grain, a, b);
+    vec3 keep = step(vec3(A.model.y - A.quant.x), abs(hp)); // 1 where the model input was clipped
+    vec3 outRgb = mix(den, c.rgb, keep);
+    imageStore(quadOut, q, vec4(outRgb, c.a));
 }
