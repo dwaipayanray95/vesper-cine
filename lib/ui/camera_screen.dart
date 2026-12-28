@@ -501,7 +501,11 @@ class _CameraScreenState extends State<CameraScreen> with SingleTickerProviderSt
   ];
   // Opt-in experiments: (label, VulkanEngine::kExp* bit).
   // Phase 1A keeps the NPU frame data path compiled out (VESPER_NPU_FRAME_PATH=0).
-  static const List<(String, int)> _benchExperiments = [];
+  static const List<(String, int)> _benchExperiments = [
+    // AI noise reduction's GPU steps without the AI chip (VulkanEngine::kExpAiGpuOnly):
+    // their own cost, to compare with the GPU time while the chip runs (memory contention).
+    ('AI NR GPU steps', 128),
+  ];
   // The guard's first step: motion search every 4th frame instead of every 2nd.
   static const _benchAlignReduced = 'All on, align every 4th';
 

@@ -851,7 +851,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         'AI Noise Reduction (beta)',
         aiNr <= 0
             ? 'OFF: the normal noise reduction. ON runs the trained noise reducer on the AI chip (Pixel 10), '
-                'with the picture 2 frames (~80 ms) later; a frame the chip misses gets the normal NR. '
+                'with the picture 3 frames (~120 ms) later; a frame the chip misses gets the normal NR. '
                 'Switches between takes'
             : 'Strength ${(aiNr * 100).round()}%: the share of the grain the AI removes (lower keeps more texture); '
                 'temporal NR stays as set, colour NR is replaced. '

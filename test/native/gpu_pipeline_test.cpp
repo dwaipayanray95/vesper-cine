@@ -898,7 +898,9 @@ int main() {
             return ok;
         };
         // The same frames with AI NR on: frame k's output arrives at call k + kAiDelay.
-        auto aiRun = [&](const FrameParams& p, bool withWorker, std::vector<std::vector<uint16_t>>& outs, int& tsErrors) {
+        auto aiRun = [&](const FrameParams& p, bool withWorker, std::vector<std::vector<uint16_t>>& outs, int& tsErrors,
+                         int exps = 0) {
+            gpu.setExperiments(exps);
             gpu.setAiNr(1.0f, model, true);
             uint64_t done0 = gpu.aiStats().done;
             int64_t rts = 0;
@@ -920,6 +922,7 @@ int main() {
                 if (shown >= 0) outs.push_back(o);
             }
             gpu.setAiNr(0.0f, model, false);
+            gpu.setExperiments(0);
             ok = aiStep(gpu, raw, baseParams(0), 9000, false, nullptr, &rts, aiS, aiO) && ok; // switches off
             ok = !gpu.aiStats().active && ok;
             return ok;
@@ -962,6 +965,18 @@ int main() {
         check(ok && same && used >= static_cast<uint64_t>(kFrames), "AI NR: NPU results are used when on time", static_cast<double>(used), kFrames);
         check(meanD <= 0.3 && maxD <= 16, "AI NR: zero grain leaves the picture as it was (mean, max codes)", meanD, 0.3);
         check(tsErr == 0, "AI NR: timestamps with the worker", tsErr, 0);
+        {
+            // GPU A/B experiment: the AI GPU steps without the NPU = the zero-grain model.
+            workerOn = false;
+            std::vector<std::vector<uint16_t>> gpuOnly;
+            int e2 = 0, maxG = 0;
+            double meanG = 0;
+            ok = aiRun(panP, false, gpuOnly, e2, VulkanEngine::kExpAiGpuOnly) && ok;
+            bool sameG = diffStats(ai, gpuOnly, maxG, meanG);
+            std::printf("  AI NR GPU steps only (kExpAiGpuOnly) vs zero-grain NPU stand-in: max diff %d codes\n", maxG);
+            check(ok && sameG && maxG == 0 && e2 == 0, "AI NR: GPU-only experiment = zero-grain model", maxG, 0);
+            workerOn = true;
+        }
         // C: grain = all of the 5x5 detail (a blur): the noise must go down.
         FrameParams still = baseParams(0); // TNR / chroma NR off, grey: noise is only what the model leaves
         std::vector<std::vector<uint8_t>> greys;

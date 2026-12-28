@@ -17,7 +17,7 @@ import java.util.Locale
  *
  * The Vulkan engine writes each frame's 8-bit model input into GPU memory the
  * NPU side can read (`nativeBuffer`), this thread runs the model and writes the
- * grain estimate back, and the engine subtracts it two frames later. A frame the
+ * grain estimate back, and the engine subtracts it three frames later. A frame the
  * NPU doesn't finish in time just gets the normal noise reduction.
  *
  * Models: assets/npu/denoiser_<16x9|4x3>_tensor_g5.tflite + denoiser_meta.json

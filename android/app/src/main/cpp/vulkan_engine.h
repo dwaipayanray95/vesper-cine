@@ -72,9 +72,9 @@ struct FrameInput {
 //   initialize()/release()                   — control thread, while no frames are flowing
 class VulkanEngine {
 public:
-    // 4 slots: with AI noise reduction a frame's slot is in use from its upload until
-    // its render two frames later (kAiDelay); without it the 4th slot only costs memory.
-    static constexpr int kRingSize = 4;
+    // 5 slots: with AI noise reduction a frame's slot is in use from its upload until
+    // its render kAiDelay frames later; without it the extra slots only cost memory.
+    static constexpr int kRingSize = 5;
 
     VulkanEngine() = default;
     ~VulkanEngine() { release(); }
@@ -106,7 +106,8 @@ public:
         float outScale = 1, outZeroPoint = 0;
         float grainScale = 6, hpMax = 24, zMax = 255;
     };
-    static constexpr int kAiDelay = 2;
+    // 3 since 0.35.1: at 2, 10-35 % of the NPU results were late on the phone (28 Dec).
+    static constexpr int kAiDelay = 3;
     // Control thread. strength 0 = off; workerReady = the NPU model is loaded.
     void setAiNr(float strength, const AiNrModel& model, bool workerReady);
     // Worker thread: next slot whose model input is ready (waits for its GPU work), or -1
@@ -174,6 +175,9 @@ public:
     // Phase 1B: spatial NR on the NPU (Anscombe pack -> async NPU -> unpack -> TNR).
     static constexpr int kExpNpuNr = 64;
     static constexpr int kNpuBufCount = 2;
+    // GPU A/B: the AI noise reduction GPU steps (split pipeline, ai_pack, ai_apply with a
+    // zero grain) without the NPU, to separate their cost from NPU memory contention.
+    static constexpr int kExpAiGpuOnly = 128;
     void setExperiments(int mask) { experiments_ = mask; }
     NpuRunner& npuRunner() { return npuRunner_; }
     bool npuZeroCopy() const { return npuZeroCopy_.load(); }
@@ -215,6 +219,10 @@ private:
         Buffer raw, shading, params, p010, vfReadback;
         VkCommandBuffer cmd = VK_NULL_HANDLE;
         VkFence fence = VK_NULL_HANDLE;
+        // AI noise reduction: stage 1 (upload .. ai_pack) is its own submission, so the
+        // NPU can start as soon as it is done instead of after the whole frame.
+        VkCommandBuffer aiCmd = VK_NULL_HANDLE;
+        VkFence aiPackFence = VK_NULL_HANDLE;
         VkSemaphore acquireSem = VK_NULL_HANDLE;
         VkCommandBuffer presentCmd = VK_NULL_HANDLE; // viewfinder copy, recorded on the submit thread
         VkFence presentFence = VK_NULL_HANDLE;
@@ -353,6 +361,7 @@ private:
     Slot slots_[kRingSize];
     // AI noise reduction state.
     VkPipelineLayout aiPackPipeLayout_ = VK_NULL_HANDLE, aiApplyPipeLayout_ = VK_NULL_HANDLE;
+    VkDescriptorSetLayout aiApplyLayout_ = VK_NULL_HANDLE;
     VkPipeline aiPackPipe_ = VK_NULL_HANDLE, aiApplyPipe_ = VK_NULL_HANDLE;
     Image aiDenImage_;                 // denoised quad of the frame being rendered (clean.comp input)
     bool aiActive_ = false;            // camera thread: the split pipeline is running

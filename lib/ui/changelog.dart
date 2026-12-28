@@ -7,6 +7,11 @@ class ChangelogEntry {
 }
 
 const changelog = <ChangelogEntry>[
+  ChangelogEntry('0.35.1', [
+    'Developer builds, AI Noise Reduction: uses less of the graphics chip, and the AI chip gets more time per frame (the picture now shows 3 frames, ~120 ms, later while it is on), so fewer frames miss the AI result',
+    'Fix: switching AI Noise Reduction on or off no longer leaves HQ and alignment paused',
+    'GPU A/B Test: new "AI NR GPU steps" line (the AI noise reduction\'s graphics work alone, without the AI chip)',
+  ]),
   ChangelogEntry('0.35.0', [
     'Developer builds: AI Noise Reduction now includes its trained model, so it can be switched on (Settings › Developer › AI Noise Reduction). Best at 24/25 fps for now',
   ]),

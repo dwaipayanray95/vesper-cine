@@ -217,6 +217,9 @@ bool VulkanEngine::createInstanceAndDevice() {
         fci.flags = VK_FENCE_CREATE_SIGNALED_BIT;
         if (vkCreateFence(device_, &fci, nullptr, &s.fence) != VK_SUCCESS) return false;
         if (vkCreateFence(device_, &fci, nullptr, &s.presentFence) != VK_SUCCESS) return false;
+        if (vkCreateFence(device_, &fci, nullptr, &s.aiPackFence) != VK_SUCCESS) return false;
+        cai.commandPool = cmdPool_;
+        if (vkAllocateCommandBuffers(device_, &cai, &s.aiCmd) != VK_SUCCESS) return false;
         VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
         if (vkCreateSemaphore(device_, &sci, nullptr, &s.acquireSem) != VK_SUCCESS) return false;
     }
@@ -255,6 +258,8 @@ bool VulkanEngine::createPipelines() {
                     VK_DESCRIPTOR_TYPE_STORAGE_BUFFER}, npuPackLayout_)) return false;
     if (!layoutFor({VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
                     VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, npuUnpackLayout_)) return false;
+    if (!layoutFor({VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                    VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER}, aiApplyLayout_)) return false;
     {
         // HQ oversampling needs an R16F image that is both writable and linearly filterable.
         const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
@@ -316,7 +321,7 @@ bool VulkanEngine::createPipelines() {
         // AI noise reduction: same binding types as npu pack / unpack.
         ai.pSetLayouts = &npuPackLayout_;
         if (vkAllocateDescriptorSets(device_, &ai, &s.aiPackSet) != VK_SUCCESS) return false;
-        ai.pSetLayouts = &npuUnpackLayout_;
+        ai.pSetLayouts = &aiApplyLayout_;
         if (vkAllocateDescriptorSets(device_, &ai, &s.aiApplySet) != VK_SUCCESS) return false;
         ai.pSetLayouts = &cleanLayout_;
         for (int par = 0; par < 2; ++par)
@@ -372,7 +377,7 @@ bool VulkanEngine::createPipelines() {
            makePipe(kNpu_packSpv, sizeof(kNpu_packSpv), npuPackLayout_, npuPackPipeLayout_, npuPackPipe_, sizeof(int32_t)) &&
            makePipe(kNpu_unpackSpv, sizeof(kNpu_unpackSpv), npuUnpackLayout_, npuUnpackPipeLayout_, npuUnpackPipe_, sizeof(int32_t)) &&
            makePipe(kAi_packSpv, sizeof(kAi_packSpv), npuPackLayout_, aiPackPipeLayout_, aiPackPipe_, 12 * sizeof(float)) &&
-           makePipe(kAi_applySpv, sizeof(kAi_applySpv), npuUnpackLayout_, aiApplyPipeLayout_, aiApplyPipe_, 12 * sizeof(float));
+           makePipe(kAi_applySpv, sizeof(kAi_applySpv), aiApplyLayout_, aiApplyPipeLayout_, aiApplyPipe_, 12 * sizeof(float));
 }
 
 void VulkanEngine::release() {
@@ -396,6 +401,7 @@ void VulkanEngine::release() {
     for (auto& s : slots_) {
         if (s.fence) vkDestroyFence(device_, s.fence, nullptr);
         if (s.presentFence) vkDestroyFence(device_, s.presentFence, nullptr);
+        if (s.aiPackFence) vkDestroyFence(device_, s.aiPackFence, nullptr);
         if (s.acquireSem) vkDestroySemaphore(device_, s.acquireSem, nullptr);
         s = Slot{};
     }
@@ -413,6 +419,8 @@ void VulkanEngine::release() {
         if (*l) vkDestroyPipelineLayout(device_, *l, nullptr);
         *l = VK_NULL_HANDLE;
     }
+    if (aiApplyLayout_) vkDestroyDescriptorSetLayout(device_, aiApplyLayout_, nullptr);
+    aiApplyLayout_ = VK_NULL_HANDLE;
     if (npuPackPipe_) vkDestroyPipeline(device_, npuPackPipe_, nullptr);
     if (npuUnpackPipe_) vkDestroyPipeline(device_, npuUnpackPipe_, nullptr);
     if (npuPackPipeLayout_) vkDestroyPipelineLayout(device_, npuPackPipeLayout_, nullptr);
@@ -1227,7 +1235,7 @@ void VulkanEngine::writeDescriptors(Slot& s, int par) {
     VkDescriptorBufferInfo aiIn{s.aiIn.buffer, 0, VK_WHOLE_SIZE};
     VkDescriptorBufferInfo aiOut{s.aiOut.buffer, 0, VK_WHOLE_SIZE};
     const VkDescriptorSet aiClean = s.aiCleanSets[par];
-    VkWriteDescriptorSet aw[12] = {
+    VkWriteDescriptorSet aw[13] = {
         w(aiClean, 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER),
         w(aiClean, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
         w(aiClean, 2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
@@ -1240,6 +1248,7 @@ void VulkanEngine::writeDescriptors(Slot& s, int par) {
         w(s.aiApplySet, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
         w(s.aiApplySet, 2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
         w(s.aiApplySet, 3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+        w(s.aiApplySet, 4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
     };
     aw[0].pBufferInfo = &params;
     aw[1].pImageInfo = &aiDen;
@@ -1253,7 +1262,8 @@ void VulkanEngine::writeDescriptors(Slot& s, int par) {
     aw[9].pImageInfo = &quadStorage;
     aw[10].pBufferInfo = &aiOut;
     aw[11].pImageInfo = &aiDen;
-    vkUpdateDescriptorSets(device_, 12, aw, 0, nullptr);
+    aw[12].pBufferInfo = &aiIn;
+    vkUpdateDescriptorSets(device_, 13, aw, 0, nullptr);
 }
 
 // ---------------------------------------------------------------------------
@@ -1422,7 +1432,8 @@ bool VulkanEngine::processFrame(const FrameInput& in, int* encoderSlot, int64_t*
     if (!ensureResources(g)) return false;
     // AI noise reduction on/off: only between takes (it changes the frame timing).
     if (!encoderSlot) {
-        const bool wantAi = aiStrength_.load() > 0.0f && aiWorkerReady_.load() && aiModelFits(g);
+        const bool wantAi = (aiStrength_.load() > 0.0f && aiWorkerReady_.load() && aiModelFits(g)) ||
+                            (experiments_.load() & kExpAiGpuOnly) != 0;
         if (wantAi != aiActive_ && !switchAiMode(wantAi)) VK_LOGW("AI noise reduction: switching %s failed", wantAi ? "on" : "off");
     }
     applyPendingWindow();
@@ -2082,7 +2093,7 @@ int VulkanEngine::aiNextJob(int timeoutMs, uint64_t* frameId, uint64_t* generati
         // fence once the slot is reused, so never block in vkWaitForFences here).
         for (;;) {
             if (s.aiFrameId != job.second || !aiAccepting_ || aiStop_) break; // slot reused / AI off
-            VkResult r = vkGetFenceStatus(device_, s.fence);
+            VkResult r = vkGetFenceStatus(device_, s.aiPackFence);
             if (r == VK_SUCCESS) {
                 if (!s.aiIn.coherent) {
                     VkMappedMemoryRange mr{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
@@ -2163,6 +2174,13 @@ bool VulkanEngine::switchAiMode(bool on) {
     destroyAiResources();
     historyValid_ = false;
     motionValid_ = false;
+    // The two paths cost differently: stages the guard paused for one don't stay
+    // paused for the other (0.35.0 kept HQ + alignment off after AI was switched off).
+    alignThrottled_ = hqThrottled_ = nrThrottled_ = alignReduced_ = false;
+    overBudgetFrames_ = underBudgetFrames_ = 0;
+    measuringStage_ = -1;
+    recoverFrames_ = 24;
+    graceFrames_ = 48;
     if (!on) {
         for (auto& s : slots_) writeDescriptors(s);
         VK_LOGI("AI noise reduction: off (NPU results used %llu, late %llu since launch)",
@@ -2240,17 +2258,26 @@ bool VulkanEngine::processFrameAi(const FrameInput& in, const Geometry& g, int i
     s.aiS = in.aiNoiseS;
     s.aiO = in.aiNoiseO;
     std::memcpy(s.params.mapped, &params, sizeof(params));
+    const bool gpuOnly = (experiments_.load() & kExpAiGpuOnly) != 0;
     AiNrModel model;
     bool pack;
     uint64_t frameId;
     {
         std::lock_guard<std::mutex> lk(aiMutex_);
         model = aiModel_;
+        if (gpuOnly && (model.width != static_cast<int>(qw) || model.height != static_cast<int>(qh))) {
+            model = AiNrModel{}; // GPU A/B without a model: zero grain, typical quantisation
+            model.width = static_cast<int>(qw);
+            model.height = static_cast<int>(qh);
+            model.inScale = 24.0f / 127.0f;
+            model.outScale = 1.0f / 127.0f;
+        }
         frameId = ++aiFrameCounter_;
         s.aiFrameId = frameId; // before the fence is reset: a worker still polling it lets go
         s.aiReady = 0;
         for (auto it = aiJobs_.begin(); it != aiJobs_.end();) it = it->first == idx ? aiJobs_.erase(it) : it + 1;
-        pack = strength > 0.0f && aiWorkerReady_.load() && aiBusySlot_ != idx && in.aiNoiseS > 0.0f;
+        pack = gpuOnly ? in.aiNoiseS > 0.0f
+                       : strength > 0.0f && aiWorkerReady_.load() && aiBusySlot_ != idx && in.aiNoiseS > 0.0f;
     }
     s.aiPacked = pack;
 
@@ -2265,9 +2292,10 @@ bool VulkanEngine::processFrameAi(const FrameInput& in, const Geometry& g, int i
         Slot& ms = slots_[m];
         {
             std::lock_guard<std::mutex> lk(aiMutex_);
-            useAi = ms.aiPacked && ms.aiFrameId != 0 && ms.aiReady == ms.aiFrameId && strength > 0.0f;
+            useAi = gpuOnly ? ms.aiPacked
+                            : ms.aiPacked && ms.aiFrameId != 0 && ms.aiReady == ms.aiFrameId && strength > 0.0f;
         }
-        if (ms.aiPacked) ++(useAi ? aiUsed_ : aiLate_);
+        if (ms.aiPacked && !gpuOnly) ++(useAi ? aiUsed_ : aiLate_);
         FrameParams p = ms.aiParams;
         p.flags[0] = encoderSlot ? 1 : 0;
         p.flags[1] = swapRB_ && swapchain_ ? 1 : 0;
@@ -2290,15 +2318,20 @@ bool VulkanEngine::processFrameAi(const FrameInput& in, const Geometry& g, int i
     }
     auto tCopy = Clock::now();
 
-    VkCommandBuffer cb = s.cmd;
-    vkResetCommandBuffer(cb, 0);
+    // Two submissions: stage 1 (s.aiCmd, fence aiPackFence: the NPU worker starts as
+    // soon as it signals) and stage 2 (s.cmd, fence s.fence).
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vkBeginCommandBuffer(cb, &bi);
     VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     mb.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
                        VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
     mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_UNIFORM_READ_BIT;
+    VkMemoryBarrier toHost{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    toHost.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    toHost.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    VkCommandBuffer cb = s.aiCmd;
+    vkResetCommandBuffer(cb, 0);
+    vkBeginCommandBuffer(cb, &bi);
     vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
     VkMemoryBarrier passDone{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -2314,7 +2347,7 @@ bool VulkanEngine::processFrameAi(const FrameInput& in, const Geometry& g, int i
         vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, queryPool_, q0);
     }
     auto aiPush = [&](float so, float sO) {
-        AiPush pc{{so, sO, strength, 0.0f},
+        AiPush pc{{so, sO, gpuOnly ? 1.0f : strength, 0.0f},
                   {model.inScale, model.inZeroPoint, model.outScale, model.outZeroPoint},
                   {model.grainScale, model.hpMax, model.zMax, 0.0f}};
         return pc;
@@ -2343,8 +2376,16 @@ bool VulkanEngine::processFrameAi(const FrameInput& in, const Geometry& g, int i
     }
     computeBarrier();
     if (queryPool_) vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, queryPool_, q0 + 1);
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &toHost, 0, nullptr, 0, nullptr);
+    vkEndCommandBuffer(cb);
+    const VkCommandBuffer stage1Cb = cb;
 
     // Stage 2: the delayed frame.
+    cb = s.cmd;
+    vkResetCommandBuffer(cb, 0);
+    vkBeginCommandBuffer(cb, &bi);
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
     if (m >= 0) {
         Slot& ms = slots_[m];
         if (useAi) {
@@ -2393,29 +2434,32 @@ bool VulkanEngine::processFrameAi(const FrameInput& in, const Geometry& g, int i
         vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, queryPool_, q0 + 2);
         vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, queryPool_, q0 + 3);
     }
-    VkMemoryBarrier toHost{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-    toHost.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-    toHost.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
     vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
                          0, 1, &toHost, 0, nullptr, 0, nullptr);
     if (queryPool_) vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queryPool_, q0 + 4);
     s.timed = queryPool_ != VK_NULL_HANDLE;
     vkEndCommandBuffer(cb);
 
-    vkResetFences(device_, 1, &s.fence);
+    VkFence fences[2] = {s.aiPackFence, s.fence};
+    vkResetFences(device_, 2, fences);
     s.renderFence = VK_NULL_HANDLE;
     if (m >= 0) slots_[m].renderFence = s.fence; // frame m's P010 is ready when this submission is
     {
+        SubmitJob first;
+        first.cb = stage1Cb;
+        first.fence = s.aiPackFence;
+        first.slot = idx;
         SubmitJob job;
         job.cb = cb;
         job.fence = s.fence;
         job.slot = idx;
         job.present = m >= 0 && swapchain_ && window_ && !swapchainStale_ && !vfPaused;
         std::lock_guard<std::mutex> lk(submitMutex_);
+        submitJobs_.push_back(first);
         submitJobs_.push_back(job);
     }
     submitCv_.notify_one();
-    if (pack) {
+    if (pack && !gpuOnly) {
         {
             std::lock_guard<std::mutex> lk(aiMutex_);
             aiJobs_.emplace_back(idx, frameId);

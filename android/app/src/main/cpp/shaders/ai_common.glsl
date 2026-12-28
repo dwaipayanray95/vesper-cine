@@ -49,6 +49,7 @@ vec3 aiGatInverse(vec3 z, vec3 a, vec3 b) {
     return vec3(aiGatInverse1(z.r, a.r, b.r), aiGatInverse1(z.g, a.g, b.g), aiGatInverse1(z.b, a.b, b.b));
 }
 
+#ifndef AI_NO_TILE
 // Staged Anscombe values of the workgroup tile + apron (clipped texels marked by alpha).
 shared vec3 sZ[kAiTileH][kAiTileW];
 
@@ -70,3 +71,4 @@ vec3 aiBoxMean(ivec2 local) {
         for (int dx = -2; dx <= 2; ++dx) s += sZ[local.y + kAiApron + dy][local.x + kAiApron + dx];
     return s / 25.0;
 }
+#endif // AI_NO_TILE
