@@ -1,0 +1,47 @@
+{
+ "format": "vesper-npu-denoiser/1",
+ "litert": "2.5.0",
+ "steps": 12000,
+ "evaluation": [
+  "ISO 120: with grain 36.5 dB -> after the noise reducer 40.2 dB",
+  "ISO 960: with grain 28.8 dB -> after the noise reducer 36.3 dB",
+  "ISO 3800: with grain 22.1 dB -> after the noise reducer 32.8 dB",
+  "8-bit: ISO 120: 36.5 dB -> 40.2 dB",
+  "8-bit: ISO 960: 28.8 dB -> 36.1 dB",
+  "8-bit: ISO 3800: 22.1 dB -> 32.3 dB"
+ ],
+ "models": {
+  "16x9": {
+   "inputScale": 0.1882352977991104,
+   "inputZeroPoint": -1,
+   "outputScale": 0.006616872735321522,
+   "outputZeroPoint": 23,
+   "shape": [
+    1,
+    1128,
+    2000,
+    4
+   ],
+   "grainScale": 6.0,
+   "zMax": 255.0,
+   "hpMax": 24.0,
+   "box": 5
+  },
+  "4x3": {
+   "inputScale": 0.1882352977991104,
+   "inputZeroPoint": -1,
+   "outputScale": 0.007092961110174656,
+   "outputZeroPoint": 13,
+   "shape": [
+    1,
+    1504,
+    2000,
+    4
+   ],
+   "grainScale": 6.0,
+   "zMax": 255.0,
+   "hpMax": 24.0,
+   "box": 5
+  }
+ }
+}

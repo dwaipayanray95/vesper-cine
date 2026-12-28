@@ -7,6 +7,9 @@ class ChangelogEntry {
 }
 
 const changelog = <ChangelogEntry>[
+  ChangelogEntry('0.35.0', [
+    'Developer builds: AI Noise Reduction now includes its trained model, so it can be switched on (Settings › Developer › AI Noise Reduction). Best at 24/25 fps for now',
+  ]),
   ChangelogEntry('0.34.0', [
     'Developer builds (beta): AI Noise Reduction in Settings › Developer. The trained noise reducer runs on the Pixel 10\'s AI chip for every frame; choose how much grain it removes (25–100 %, 60 % keeps more texture than 100 %). The picture is shown two frames (~80 ms) later while it is on, and a frame the chip misses gets the normal noise reduction. The badge "AI NR" shows it is working (amber with a % when the chip misses frames). It switches between takes, never during one. Needs the compiled model from the training notebook in the build',
   ]),
