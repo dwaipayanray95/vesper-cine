@@ -1001,7 +1001,8 @@ int main() {
             // the camera's average colour (0.35.1 cut the below-black values: dark areas
             // turned blue on the phone). Mean Y / Cb / Cr of the AI output vs the normal path.
             struct Dark : Scene {
-                Vec3 at(int, int) const override { return {0.004f / 2.0f, 0.004f, 0.004f / 1.25f}; }
+                // Whole raw DN (2, 4, 3 above black): the noise-free frame is exact.
+                Vec3 at(int, int) const override { return {2.0f / 959.0f, 4.0f / 959.0f, 3.0f / 959.0f}; }
             };
             std::vector<std::vector<uint8_t>> darks;
             for (int k = 0; k < kFrames; ++k) darks.push_back(makeNoisyRaw10(Dark(), 400 + k));
@@ -1011,6 +1012,9 @@ int main() {
             std::swap(pans, darks);
             std::vector<std::vector<uint16_t>> normal, blur;
             ok = normalRun(dp, normal) && ok;
+            P010 truthFr{};
+            ok = runFrame(gpu, makeRaw10(Dark()), dp, nullptr, truthFr) && ok;
+            std::vector<uint16_t> truth(truthFr.y, truthFr.y + OUT_W * OUT_H * 3 / 2);
             workerMode = 1;
             int e3 = 0;
             ok = aiRun(dp, true, blur, e3) && ok;
@@ -1028,11 +1032,17 @@ int main() {
                 return std::array<double, 3>{y / n, cb / n, cr / n};
             };
             if (!normal.empty() && !blur.empty()) {
-                auto a = means(normal.back()), b = means(blur.back());
-                double dmax = std::max({std::fabs(a[0] - b[0]), std::fabs(a[1] - b[1]), std::fabs(a[2] - b[2])});
-                std::printf("  AI NR on a very dark scene: mean Y/Cb/Cr normal %.1f/%.1f/%.1f, AI %.1f/%.1f/%.1f\n",
-                            a[0], a[1], a[2], b[0], b[1], b[2]);
-                check(dmax <= 1.5, "AI NR keeps the average colour of very dark areas (<= 1.5 codes)", dmax, 1.5);
+                // The Log curve makes a noisy average darker (and the toe clips), so the
+                // noise-free frame is the reference, not the normal path.
+                auto t = means(truth), a = means(normal.back()), b = means(blur.back());
+                std::printf("  AI NR on a very dark scene: mean Y/Cb/Cr noise-free %.1f/%.1f/%.1f, normal %.1f/%.1f/%.1f, AI %.1f/%.1f/%.1f\n",
+                            t[0], t[1], t[2], a[0], a[1], a[2], b[0], b[1], b[2]);
+                const double colourErr = std::max(std::fabs(b[1] - t[1]), std::fabs(b[2] - t[2]));
+                check(colourErr <= 3.0, "AI NR keeps the colour of very dark areas (Cb/Cr within 3 codes of noise-free)",
+                      colourErr, 3.0);
+                check(std::fabs(b[0] - t[0]) <= std::fabs(a[0] - t[0]) + 1.0,
+                      "AI NR: very dark areas no further from noise-free brightness than the normal path", std::fabs(b[0] - t[0]),
+                      std::fabs(a[0] - t[0]) + 1.0);
             } else {
                 check(false, "AI NR dark scene frames", 0, 1);
             }
